@@ -6,14 +6,16 @@ Score each item of the document individually on five axes. The document's
 ## The five axes
 
 ### 1. Atomicity — can a fresh agent finish it in one session?
-- **A**: One commit, ≤30 turns, named files. ("Add ownership guard to
-  `save_offer` RPC")
+- **A**: One commit, a bounded number of turns, named files. ("Add ownership
+  guard to `save_offer` RPC")
 - **B**: Splittable mechanically — the item enumerates or implies its own
   parts. ("Decompose these 5 functions" → 5 tasks)
 - **C**: Size unknowable until work starts. ("Triage the type errors" — how
-  many? what kinds?) → emit a `recon` task first.
-- **D**: A program, not a task. ("Migrate views in domain batches") → needs
-  grilling to find the batch boundaries, then splits into many tasks.
+  many? what kinds?) → emit a `recon` task first; plan the real work as the
+  next wave.
+- **D**: A program, not a task. ("Migrate views in domain batches") → resolve
+  the batch boundaries from the repo's structure (a decision row only if the
+  repo cannot draw them), then split into many tasks across waves.
 
 ### 2. Verifiability — does an honest gate exist?
 - **A**: A repo command proves the work. (`npm test`, `check:routes`)
@@ -22,8 +24,13 @@ Score each item of the document individually on five axes. The document's
   typing. → prescribe a stricter command or a ratchet.
 - **C**: The metric starts dirty (pre-existing failures) → ratchet: the count
   may never rise; tightens as it falls.
-- **D**: No verification exists and none can be scripted (visual/judgment
-  outcomes). → `review` at best; flag in .agent/PLAN-SUMMARY.md.
+- **D**: No command fully proves it (visual or judgment outcomes). → `review`
+  with the strongest partial gate (build, typecheck, lint) and a `verify:`
+  scenario; flag it in .agent/PLAN-SUMMARY.md § Gate debt. No partial gate at
+  all → `owner`.
+
+Independently of the grade: if the task changes behavior a user or caller
+observes, it gets a `verify:` line.
 
 ### 3. Reversibility — what does a bad run cost?
 - **A**: Fully contained in a branch; `git branch -D` undoes everything.
@@ -37,29 +44,37 @@ Score each item of the document individually on five axes. The document's
 - **A**: Spot-checks pass (paths exist, scripts exist, counts roughly hold).
 - **B**: Minor drift (counts off, files moved) → correct in the task body,
   note in .agent/PLAN-SUMMARY.md.
-- **C**: The item references things that don't exist → grill or drop; never
-  emit a task against phantom state.
+- **C**: The item references things that don't exist → resolve (the repo
+  usually shows what replaced it) or drop; never emit a task against phantom
+  state. If neither is possible, it is a structural decision row.
 
 ### 5. Decision-completeness — are the judgment calls made?
 - **A**: No open decisions; the item says exactly what and how.
-- **B**: Open decisions with an obvious default → propose the default during
-  grilling, get a yes/no.
-- **C**: Open decisions that only the owner can make (what to keep vs delete,
-  which of two patterns wins, naming, API shape) → these ARE the grilling
-  agenda. An item is not emittable until its C-decisions are answered.
+- **B**: Open questions the evidence answers (repo, exemplars, history, the
+  doc elsewhere, CONTEXT.md, technical convention) → resolve them yourself and
+  list them in § Auto-resolved with the evidence. Do not ask.
+- **C**: Open decisions only the owner can make (keep vs delete, which of two
+  patterns wins, API shape, any business rule) → ledger rows in
+  `.agent/DECISIONS.md`, asked once in the batch. A **rule-level** C does not
+  block emission: the task lists the row in `decisions:` and runs
+  parametrically, indicative, if it stays unanswered. A **structural** C
+  (which tasks exist, their scope) is answered before emission, or emitted
+  with its default and flagged in the plan summary.
 
 ## Mapping scores to action
 
 | Profile | Action |
 |---|---|
-| A across the board | Compile directly (Phase 3), light or no grilling |
-| Atomicity B/D, rest fine | Split during Phase 3; confirm boundaries in grilling |
-| Atomicity C | Emit one `recon` task; re-triage after it runs |
-| Verifiability B/C | Prescribe stricter gate / ratchet; confirm with user |
-| Verifiability D | Cap at `review`; say why in .agent/PLAN-SUMMARY.md |
-| Reversibility D | `owner`. Grilling cannot change this. |
+| A across the board | Compile directly (Phase 3) |
+| Atomicity B/D, rest fine | Split during Phase 3 along the boundaries the repo draws |
+| Atomicity C | Emit one `recon` task; plan the real work as the next wave (chain mode) |
+| Verifiability B/C | Prescribe stricter gate / ratchet; record why in Auto-resolved |
+| Verifiability D | `review` + partial gate + `verify:`; § Gate debt |
+| Reversibility D | `owner`. No answer changes this. |
 | Groundedness B/C | Verify against repo; correct or drop |
-| Decision C | Grill until answered; do not emit before |
+| Decision B | Resolve; § Auto-resolved |
+| Decision C | Ledger row; `decisions:` on the task |
+| Money / security / data / privacy / legal | `sensitive:` tags → reinforced skeptics |
 
 ## Risk class decision table
 
@@ -70,9 +85,41 @@ Start from `auto` and demote on the first match:
 3. Decides what to keep vs discard (files, deps, data) → **owner**
 4. Security-sensitive logic, auth contracts, tenancy/RLS changes → **review**
 5. Public API / schema shape decisions → **review**
-6. No honest gate (Verifiability D) → **review**
+6. No full gate (Verifiability D) → **review**
 7. Blast radius > ~20 files in one task → **review** (or split until under)
 8. Otherwise, with an honest gate → **auto**
 
-Rules 1–3 are absolute. Rules 4–7 may be relaxed ONLY by the user explicitly,
-during grilling, per-task — record the relaxation in .agent/PLAN-SUMMARY.md.
+Rules 1–3 are absolute. Rules 4–7 may be relaxed ONLY by the owner
+explicitly, in the decision batch, per task — record the relaxation in
+.agent/PLAN-SUMMARY.md.
+
+### What each class means in the two-gate loop
+
+| Class | Who executes | When a human looks |
+|---|---|---|
+| `auto` | the loop | gate 2 (the final PR), like everything else |
+| `review` | the loop, under `skeptics_review` skeptics (default 2; `sensitive:` raises it to `skeptics_sensitive`) | gate 2 — flagged in its own section of the final PR |
+| `owner` | the human, never the loop | gate 2 — a checklist in the final PR, done after merge |
+
+`review` no longer parks work for a human mid-run; the extra scrutiny is
+mechanical (more skeptics, different lenses) and the human judgment is
+concentrated at the final PR. `owner` tasks are **leaves**: no runnable task
+may depend on one — if work truly needs an owner step first (a secret
+provisioned, a live migration applied), that work belongs to a later triage,
+after gate 2.
+
+## Sensitivity — the `sensitive:` tag
+
+Orthogonal to risk: an `auto` task can compute an invoice total. Tag any task
+that:
+
+- computes, stores or moves **money** (amounts, rounding, currency, tax, refunds)
+- touches **security** (authn, authz, sessions, tenancy, input reaching a
+  query or a shell, secrets handling)
+- migrates, backfills or deletes **data**
+- handles **privacy**-relevant personal data
+- produces **legal**ly meaningful text or records
+
+Each tag becomes a skeptic lens (see `references/skeptic-charter.md`), and the
+task gets `skeptics_sensitive` independent skeptics, all of which must fail to
+refute the work before it can be integrated.

@@ -1,25 +1,55 @@
 ---
 name: doc-triage
-description: Transform any planning document (roadmap, PRD, spec, audit report, TODO list, migration plan) into atomic, gated, risk-classified tasks that an autonomous agent loop (Ralph loop / claude-autorun) can execute unattended. Use this skill whenever the user wants to run a document with an agent loop, asks "can Claude autorun this doc", wants to turn a roadmap/PRD/spec into tasks or GitHub issues for agents, mentions doc-triage, grilling a document, or preparing work for overnight/non-stop agent execution. Also trigger when a user drops a planning document and asks to "make this runnable", "split this into tasks", or "prepare this for the loop" — even if they don't name the skill.
+description: Transform any planning document (roadmap, PRD, spec, audit report, TODO list, migration plan) into atomic, gated, risk-classified tasks — plus a batched decision ledger, a gate policy and a wave plan — that an autonomous agent loop (Ralph loop / claude-autorun) executes unattended between exactly two human gates. Use this skill whenever the user wants to run a document with an agent loop, asks "can Claude autorun this doc", wants to turn a roadmap/PRD/spec into tasks or GitHub issues for agents, mentions doc-triage, grilling a document, or preparing work for overnight/non-stop agent execution. Also trigger when a user drops a planning document and asks to "make this runnable", "split this into tasks", or "prepare this for the loop" — even if they don't name the skill. Also used non-interactively by the runner in chain mode to triage the next planned wave.
 ---
 
 # Doc Triage
 
 Compile a human planning document into an execution queue for autonomous coding
 agents. The output is a set of atomic tasks — each with a risk class, a gate
-command, and dependencies — that a Ralph-style loop can work through unattended.
+command, dependencies and the decisions it hinges on — plus the three files
+that let a loop run from start to finish with a human involved exactly twice.
 
 The core problem this skill solves: planning documents are written for humans
-reading over weeks. Agents get a fresh context every iteration and ~30 turns.
-"Migrate views in domain batches" is a fine roadmap line and a terrible task.
-The gap between the two is closed by *interrogation*, not parsing — and the
-questions must be answered by a human who knows the project, because guessing
-at them poisons every downstream run.
+reading over weeks. Agents get a fresh context every iteration and a bounded
+number of turns. "Migrate views in domain batches" is a fine roadmap line and a
+terrible task. The gap between the two is closed by **resolution, not
+parsing**: most gaps are answerable from the repository and the document
+itself, and you answer them. The few that only the owner can answer are
+gathered into **one batch**, answered once — never trickled out as an
+interrogation, and never guessed.
+
+## The two human gates
+
+Everything this skill emits serves a loop with exactly two places where a human
+is required (declared in `.agent/GATES.md`):
+
+| Gate | When | What the human does |
+|---|---|---|
+| **1 — Decisions & plan** | before the loop | answers the decision batch once, reads `.agent/PLAN-SUMMARY.md`, runs `agent approve` |
+| **2 — Final review** | when the run ends | reviews and merges the final PR the loop opened |
+
+Between the two, everything proceeds on green: each task's shell gate, one or
+more skeptics that must fail to refute the work, an end-to-end verification
+when the task declares one, a merge train, and an integration gate (build +
+test + smoke) at the end of each wave — after which the next wave is triaged by
+this skill in **chain mode**, unattended. The only mid-run escalation is
+**slice-review**: a wave that cannot verify.
+
+Two consequences shape every phase below:
+
+- **A question you ask the human is expensive; a question you answer wrongly
+  is worse.** Resolve everything the evidence resolves; batch only what it
+  cannot; guess nothing that is a business rule.
+- **Nothing in the queue may assume a human will step in mid-run.** `review`
+  tasks run autonomously under reinforced skeptics and are flagged in the
+  final PR. `owner` tasks never run: they are the final PR's checklist, so no
+  runnable task may depend on one.
 
 ## The three phases
 
-Work through these in order. Do not skip the assessment; do not start emitting
-tasks before the grilling has closed every gap the assessment found.
+Work through these in order. Do not skip the assessment; do not emit tasks
+before the decision batch has been put to the user.
 
 ### Phase 1 — Assess (never a yes/no)
 
@@ -28,11 +58,9 @@ documents drift, and a task built on a stale claim fails confusingly at 3am.
 Check: do the paths it names exist? Do the npm/CI scripts it references exist
 in package.json? Are counts it cites ("70 edge functions") still true?
 
-Score the document against the readiness rubric in
-`references/readiness-rubric.md` (read it now if you haven't). The rubric
-yields a per-item verdict, not a document verdict: some items in a doc may be
-ready while others need heavy grilling. Produce a short assessment summary for
-the user:
+Score the document against `references/readiness-rubric.md` (read it now if
+you haven't). The rubric yields a per-item verdict, not a document verdict.
+Produce a short assessment for the user:
 
 - Items already atomic + gateable (can compile directly)
 - Items too big (need splitting — say into roughly how many)
@@ -40,68 +68,141 @@ the user:
   or no verification command exists at all)
 - Items that are irreversible or outside the repo (prod, history, deletion,
   secrets) — these will be classified `owner` no matter what
+- Items touching money, security, personal data or legal wording — these get
+  a `sensitive:` tag and reinforced skeptics
 - Claims in the doc that contradict the actual repo state
 - Vocabulary that is ambiguous or project-specific (candidates for CONTEXT.md)
+- **Every open question you found, tagged** `resolvable` (the repo, the doc,
+  CONTEXT.md or a convention answers it — say where) or `decision` (only the
+  owner can answer it)
 
-If EVERY item lands in the first bucket, say so, skip Phase 2, and go straight
-to Phase 3. This almost never happens with real documents.
+Also sketch the **waves**: the slices the document will be consumed in. Wave 1
+is a **vertical slice** — the thinnest path through every layer the document
+touches (schema → logic → API → UI, or whatever the layers are here), proven
+end to end by a smoke command. Later waves widen it. Only wave 1 is emitted
+now; the others are planned in `.agent/WAVES.md` and triaged in chain mode once
+the previous wave verifies, against the repository as it will be then.
 
-### Phase 2 — Grill
+### Phase 2 — Resolve, then batch
 
-Interrogate the user to close every gap from Phase 1. Full protocol in
-`references/grilling-guide.md` — read it before asking your first question.
-The essentials:
+Full protocol in `references/grilling-guide.md` — read it before resolving
+anything. The essentials:
 
-- **One question at a time.** Never a wall of questions. Each answer changes
-  what to ask next.
-- **Adversarial, not clerical.** Do not ask the user to restate the document.
-  Ask the questions whose answers are NOT in the document: the sharp edges,
-  the "what happens when", the "which of these two contradictory things wins".
-- **Every answer becomes an artifact.** Decisions go into the emitted tasks.
-  Vocabulary goes into `CONTEXT.md` (create it if absent, append if present) —
-  a glossary of project terms so future agents and future grilling sessions
-  use 1 word where 20 would drift.
-- **Track a visible countdown.** Tell the user roughly how many open gaps
-  remain so they can feel progress. Expect 15–50 questions for a strategy
-  document; a tight PRD might need 5.
-- **Stop when saturated,** not when tired: when every planned task has an
-  owner-approved size, gate, and risk class, the grilling is done.
+1. **Resolve everything the evidence resolves, yourself.** Contradictions the
+   repo settles, paths, scripts, counts, conventions an exemplar file already
+   shows, gate commands, sizing, sequencing a dependency makes obvious,
+   vocabulary the code uses consistently. Record each in
+   `.agent/PLAN-SUMMARY.md` § Auto-resolved, with its evidence (a path, a
+   command, a doc line) so the owner can audit the call in seconds. Do not
+   ask the user any of these.
+2. **What remains is a decision** only if *all* hold: the repo and the
+   document cannot answer it; a different answer would change a task, a gate,
+   a risk class, or behavior a user or customer can observe; and getting it
+   wrong costs more than a parameter change. Business rules (pricing, tax,
+   rounding, eligibility, limits, retention, permissions, legal wording) are
+   decisions by default — never infer them from "what's usual".
+3. **Write each decision as a row** of `.agent/DECISIONS.md` (template:
+   `assets/DECISIONS.md`): `id | question | options | default | impact |
+   status | answer`, status `open`. Every row carries a recommended default
+   and the reason for it — a guess to correct beats a blank to fill.
+4. **Put the whole batch to the user in ONE message**: the setup choices
+   (queue mode, see Phase 3; integration branch), then the decision rows,
+   ordered by impact, each answerable in one line. Tell them they can answer
+   inline, accept all defaults, edit the file, or leave rows open — open rows
+   become `deferred` at `agent approve`, and the loop implements them
+   parametrically with the recommended default, marked indicative, to be
+   settled at the final PR.
+5. **Apply the answers, once.** Record them in the ledger (`answered` +
+   `answer`), restate each in one line, never re-ask. Structural answers
+   (scope, splits, ordering, a risk relaxation) shape the emission;
+   rule-level answers are read by the loop at run time, so a row the user
+   leaves open costs nothing now.
+
+No countdown of thirty questions, no "one question per message". If a reply
+opens a genuinely new decision, add it to the ledger and ask it in one
+follow-up batch — at most once more. Everything after that is `deferred`.
 
 ### Phase 3 — Emit
 
-Produce the task queue. Format spec and templates in
-`references/task-format.md` (read it before emitting). Three modes — ALWAYS
-ask the user which one before emitting anything; never infer silently. Frame
-the question with a recommendation based on context (solo vs team, which
-remote the repo has, whether the tracker should stay clean), but the user
-decides:
+Format spec and templates in `references/task-format.md` (read it before
+emitting). Three transports — the choice is part of the Phase 2 batch, with a
+recommendation (solo vs team, which remote the repo has, whether the tracker
+should stay clean); never infer it silently:
 
-- **local**: `.agent/queue/NNN-slug.md` files in the repo (solo work, experiments,
-  or keeping the team tracker unpolluted)
-- **github**: GitHub issues via `gh`, labeled by risk class (team visibility,
-  review threads, assignment)
-- **gitlab**: GitLab issues via `glab`, labeled by risk class (same benefits,
-  GitLab-hosted projects)
+- **local**: `.agent/queue/NNN-slug.md` files in the repo
+- **github**: GitHub issues via `gh`, labeled by risk class
+- **gitlab**: GitLab issues via `glab`, labeled by risk class
 
 Before promising an issue mode, verify the CLI is present and authenticated
-(`gh auth status` / `glab auth status`). If it isn't, offer two paths and let
-the user pick: pause while they authenticate, or **fall back to local mode
-now** — emit `.agent/queue/NNN-slug.md` files instead. The fallback loses nothing:
-deps resolve by task id, not issue number, so a local queue can be re-emitted
-as issues later without breaking the graph. Never emit half a queue into a
-broken mode, and never silently switch modes — say what happened and why.
+(`gh auth status` / `glab auth status`). If it isn't, offer to pause while they
+authenticate or **fall back to local mode** — deps resolve by task id, so a
+local queue can be re-emitted as issues later. Never emit half a queue into a
+broken mode, and never silently switch modes.
 
-Every task, regardless of mode, carries the same frontmatter contract:
-`id`, `title`, `risk` (auto|review|owner), `deps`, `gate`. The runner refuses
-anything that isn't `auto`, so a wrong risk class is the single most dangerous
-mistake this skill can make. When unsure, classify stricter: a wrong `owner`
-costs a human ten minutes; a wrong `auto` can cost a codebase.
+Emit, in this order:
 
-Always finish by writing `.agent/PLAN-SUMMARY.md`: the task table, dependency order,
-what was split and why, everything classified `owner` and why, every gate you
-could not find an honest version of, and every doc-vs-repo contradiction found
-in Phase 1. This is the document the human reviews before launching the loop —
-optimize it for a fast, high-confidence review.
+1. **The wave-1 tasks.** Frontmatter contract: `id`, `title`, `risk`
+   (auto|review|owner), `deps`, `gate`, `wave`, and when they apply
+   `decisions` (ledger ids the task depends on), `verify` (a one-line
+   end-to-end scenario for behavioral tasks), `sensitive` (money, security,
+   data, privacy, legal…), `skeptics` (an explicit count). A wrong risk class
+   is the single most dangerous mistake this skill can make; when unsure,
+   classify stricter.
+2. **The smoke path.** If the repo has no command that exercises the slice end
+   to end, wave 1 includes a task that writes one (e.g. `scripts/smoke.sh`:
+   boot, one real request through the slice, assert the response, tear down),
+   gated on running it.
+3. **`.agent/GATES.md`** from `assets/GATES.md`: fill `integration_build`,
+   `integration_test`, `integration_smoke` with real commands you ran or
+   verified exist, `worktree_setup` if the lockfile autodetect is wrong, and
+   leave `decision_gate: pending` — only `agent approve` changes it.
+4. **`.agent/DECISIONS.md`** — the ledger with the user's answers applied.
+5. **`.agent/WAVES.md`** from `assets/WAVES.md`: one row per wave, wave 1
+   `queued`, the rest `planned`, each with the source section it consumes.
+6. **`.agent/PLAN-SUMMARY.md`**: the approach (the architecture the tasks
+   implement, in a few lines a reviewer can approve or reject), the
+   auto-resolved list with evidence, the task table, waves, splits, owner
+   items, gate debt, doc drift, and the decisions — every deferred one with the
+   tasks that will run it indicatively. This is what the human reads at gate 1:
+   optimize it for a fast, high-confidence review.
+
+Finish by telling the user what gate 1 consists of: answer any open rows in
+`.agent/DECISIONS.md` (or leave them to be deferred), read
+`.agent/PLAN-SUMMARY.md`, then `agent approve` and `agent run`.
+
+## Chain mode — triaging the next wave, unattended
+
+The runner invokes this skill in chain mode after a wave's integration gate is
+green, in its own worktree, with no human attached. The prompt says
+`CHAIN MODE`. Everything above applies except that **you can ask nothing**:
+
+- Read `.agent/WAVES.md`; take the next `planned` wave. Read
+  `.agent/PLAN-SUMMARY.md`, `.agent/DECISIONS.md`, `.agent/PROGRESS.md` and
+  `CONTEXT.md` first — they are what the previous waves learned.
+- Phase 1 against the repository **as it is now**: the previous wave changed
+  it. Recon outputs (`docs/plans/…`) from the previous wave are inputs.
+- Phase 2 without the human: resolve what the evidence resolves; every
+  remaining decision becomes a ledger row with status **`deferred`** and a
+  recommended default (ids `D-w<N>-<k>`), and the tasks that depend on it
+  list it in `decisions:`. Never leave a row `open` — the runner rejects the
+  queue if you do. Answered rows bind you.
+- Phase 3 for that wave only: tasks with `wave: <N>` and ids unique across the
+  whole queue, always as local files in `.agent/queue/` (the runner publishes
+  them as issues itself in issue modes). Update `.agent/WAVES.md` (that wave →
+  `queued`) and append a `## Wave <N>` section to `.agent/PLAN-SUMMARY.md`.
+  Commit on the current branch; never push.
+- The last line of your final response, with nothing after it, is exactly one
+  of:
+  - `CHAIN: QUEUED <n>` — n tasks emitted
+  - `CHAIN: NONE` — no planned wave remains
+  - `CHAIN: ESCALATE <one line why>` — the slice cannot be triaged without a
+    human: its premise is contradicted by the repo, it consists only of
+    `owner` work, or a structural decision (scope, what to keep vs delete)
+    has no defensible default. This stops the loop for slice-review; use it
+    only for those reasons, never for a rule-level decision (defer those).
+
+The runner validates what you emit exactly like a gate-1 queue (graph, gates,
+waves, no open decisions) before merging it.
 
 ## Rules that hold across all phases
 
@@ -110,48 +211,69 @@ path or a fabricated npm script fails at runtime and wastes a session window.
 If the document references something that doesn't exist, record it in
 .agent/PLAN-SUMMARY.md; never invent it.
 
-**No gate, no auto.** The gate must be a real command that already exists in
-the repo, and it must genuinely prove the work. Apply the "bad-faith test":
-could an agent satisfy this gate while doing the task badly? (Classic trap:
-a build that ignores types passing a typing task.) If the metric starts dirty
-and can't reach zero yet, prescribe a ratchet — count may never rise — rather
-than pretending it can pass clean. If no honest gate exists, the task is
-`review` at best, and .agent/PLAN-SUMMARY.md says why.
+**Never guess a business rule.** A rule the owner has not answered is a
+ledger row, and the task implements it parametrically (one named parameter
+defaulting to the recommended default, every dependent site marked
+`INDICATIVE(<id>)`). A plausible-looking invented rule is the worst artifact
+this workflow can produce: it passes every gate and ships.
 
-**Size for one session.** One task ≈ one commit, ≤ ~30 agentic turns, a
+**No gate, no task.** Every runnable task has a gate: a real command that
+already exists in the repo (or that an earlier task in the queue creates) and
+that genuinely proves the work. Apply the bad-faith test: could an agent
+satisfy this gate while doing the task badly? (Classic trap: a build that
+ignores types passing a typing task.) If the metric starts dirty and can't
+reach zero yet, prescribe a ratchet — the count may never rise. If only a
+partial gate exists (judgment, visual outcomes), the task is `review` with the
+strongest partial gate plus a `verify:` scenario, and .agent/PLAN-SUMMARY.md
+says why. If not even that exists, it is `owner`.
+
+**Behavior gets a `verify:` line.** When a task changes what a user or caller
+observes, write the one-line scenario that demonstrates it (`POST /offers
+without billing address → 201, and it is listed by GET /offers`). The loop
+exercises it end to end after the gate; unit tests alone are not that.
+
+**Size for one session.** One task ≈ one commit, a bounded number of turns, a
 handful of files. When an item's true size is unknowable until work starts,
 emit a single `recon` task whose deliverable is the split itself (a plan
-written to a file), consumed by the next triage pass. Do not guess at fifty
-unknown files.
+written to a file), and plan the real work as the next wave: chain mode
+consumes the recon output. Do not guess at fifty unknown files.
 
 **Irreversible means owner. Always.** Git history rewrites, force-push, file
 or secret deletion, production deploys, live-DB migrations, key rotation,
 dependency removal, anything the source document itself marks as needing a
-human / a live system / team coordination. No amount of grilling converts
-these to `auto` — the human does them, the skill just puts them in the queue
-so they aren't forgotten.
+human / a live system / team coordination. No answer converts these to
+`auto` — the human does them after gate 2, from the final PR's checklist, and
+nothing runnable depends on them.
 
 **Already-done work is not re-emitted.** Check git log and the repo state for
 items the document lists but that have already landed.
 
 **Write for the amnesiac.** Every emitted task will be read by an agent with
-zero memory of this conversation, this document, or the grilling. The task
-body must be self-sufficient: goal, rules, steps, done-when, and a NEVER list.
-If understanding a task requires reading the source document, the task is
-not finished.
+zero memory of this conversation, this document, or the batch. The task body
+must be self-sufficient: goal, rules, steps, done-when, and a NEVER list. If
+understanding a task requires reading the source document, the task is not
+finished.
 
 ## Anti-patterns (each of these has burned someone)
 
-- Emitting the whole document in one pass. Triage ONE phase/section per pass;
-  re-run after it lands. Later phases depend on knowledge that only exists
-  after earlier ones execute.
-- Letting the user skip the grilling "because the doc is detailed". Detail is
-  not the same as decisions. A detailed doc can still contain "delete the
-  unneeded files" — which file is unneeded is a decision.
+- **Interrogating live.** Thirty questions one at a time, half of them
+  answerable from the repo. The owner's attention is the scarcest resource in
+  the workflow; spend it once, on the decisions only they can make.
+- **Asking what the evidence answers** — and its mirror, **answering what only
+  the owner can**: a confident default on a keep-vs-delete list or a refund
+  window, emitted as if decided.
+- Emitting the whole document in one pass. Emit wave 1; plan the rest in
+  WAVES.md. Later waves depend on knowledge that only exists after earlier
+  ones execute — chain mode triages them when that knowledge exists.
+- A first wave that is horizontal (all the schema, then all the API…). Nothing
+  is provable end to end until the last wave, and the integration gate has
+  nothing to smoke. Slice vertically.
 - Gates written as prose ("verify the view still works"). A gate is a shell
-  command with an exit code, nothing else.
+  command with an exit code, nothing else. A `verify:` line is not a gate.
 - Classifying by effort instead of risk. A trivial `rm -rf docs/old/` is
   `owner`; a grueling 400-error type-triage is `auto`. Risk = reversibility ×
   blast radius, not difficulty.
+- A runnable task that depends on an `owner` task. The loop never waits for a
+  human mid-run; restructure so the owner step comes after gate 2.
 - Softening a NEVER list to make a task self-contained. The NEVER list is
   load-bearing; copy it faithfully into every task it applies to.

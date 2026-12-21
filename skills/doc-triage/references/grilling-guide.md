@@ -1,91 +1,162 @@
-# Grilling Guide
+# Resolve, then batch — the decision guide
 
-The grilling exists to extract the decisions that are in the owner's head and
-NOT in the document. It is adversarial rubber-ducking: the goal is to make the
-user decide, not to make them repeat themselves.
+(Kept under its historical name. The grilling still happens — mostly against
+the repository, not the owner.)
 
-## Mechanics
+The goal is unchanged: extract the decisions that are in the owner's head and
+NOT in the document. What changed is how. A live interrogation spends the
+owner's attention on questions the repo could have answered, and trickles the
+real decisions out one message at a time. Instead: **you** resolve everything
+the evidence resolves, and the owner answers what is left **once, in a batch**.
+Whatever they leave open runs parametrically and comes back at the final PR.
 
-- **One question per message.** The answer to each question determines the
-  next one. Batched questions get batched, shallow answers.
-- **Lead with your best guess.** "The doc says 'standardize error handling' —
-  I'd read that as: all mutations surface errors via notificationContext
-  toasts, queries via the per-section ErrorBoundary. Is that the standard, or
-  is there more to it?" A guess to correct beats a blank to fill; it is
-  faster for the user and it exposes YOUR misreadings early.
-- **Count down out loud.** "8 gaps left, next: migrations." Progress you can
-  feel is what keeps a 40-question session from being abandoned at 15.
-- **Answers are commitments.** Once the user decides, restate it in one line,
-  record it, and never re-ask. Re-asking a settled question destroys trust in
-  the whole session.
-- **Detect fatigue.** If answers get terse ("yes", "fine", "whatever you
-  think"), offer to checkpoint: emit tasks for what is settled, park the rest
-  as a named follow-up grilling. A half-grilled queue that is honest about
-  its gaps beats a fully-grilled one built on "whatever you think".
+## Step 1 — Resolve from evidence
 
-## The question taxonomy — in priority order
+For every gap Phase 1 found, look for the answer in this order, and stop at
+the first source that settles it:
 
-Ask in this order. Early categories invalidate later ones (no point sizing a
-task the repo contradicts).
+1. **The repository** — code, config, schema, `package.json` scripts, CI
+   files, tests (tests encode decisions someone already made).
+2. **Exemplar files** — the pattern the codebase already follows for the same
+   kind of thing. "How should errors surface?" is answered by the three most
+   recent features, not by the owner.
+3. **git history** — the commit that introduced a pattern usually says why;
+   a reverted attempt says what not to do.
+4. **The document itself** — including the parts the gap isn't in. Documents
+   often answer in section 7 what section 2 leaves open.
+5. **CONTEXT.md** — vocabulary and decisions from earlier triage sessions.
+6. **Engineering convention** — for *technical* choices with no business
+   meaning (naming a helper, which test file, an index on a foreign key), the
+   conventional answer is the answer.
 
-### 1. Contradictions (doc vs repo, doc vs doc)
-"The doc says the house style is raw inline queries, but it also says
-react-query becomes the standard. Which wins for NEW code starting now, and
-does the loop migrate old code or only stop the bleeding?"
+Each resolution is one line in `.agent/PLAN-SUMMARY.md` § Auto-resolved:
 
-### 2. Irreversibles hiding inside items
-Scan every item for verbs that destroy: delete, remove, purge, rewrite,
-rotate, squash, force. "Item 5 says 'root declutter' — that includes deleting
-CSV dumps. Deletion is owner-only in this workflow. Do you want (a) the agent
-to MOVE candidates to a `_trash/` folder for your review [auto-able], or
-(b) the whole item parked for you [owner]?"
+```
+- Error surfacing for mutations: notificationContext toasts — as in
+  src/features/offers/useSaveOffer.ts:41, src/features/brand/useBrand.ts:88
+- Gate for the typing task: tsc ratchet (build uses esbuild, ignores types —
+  vite.config.ts:12)
+```
 
-### 3. Boundary decisions (keep/discard, this-or-that, naming)
-The doc says "keep the canon docs". "Give me the exhaustive keep-list, or a
-rule a script can apply. 'The handful of living docs' is not something an
-agent can evaluate at 3am."
+The evidence is the point: it lets the owner audit thirty calls in a minute
+instead of answering thirty questions in an hour. A resolution you cannot
+point at is not a resolution — it is a decision.
 
-### 4. Gates
-For every would-be-auto task: "What command proves this worked?" Then the
-bad-faith test, out loud: "Could the agent pass that command while botching
-the task? Your build ignores types — so for the typing task, `npm run build`
-is a rubber stamp. I propose a tsc-error ratchet instead. OK?"
+## Step 2 — Is it really a decision?
 
-### 5. Sizing and batch boundaries
-"'Migrate views in domain batches' — the repo has 21 module folders. Batch =
-one module? And which module first? I'd propose the smallest (looks like
-`brand/`, 4 views) to prove the pattern cheaply."
+A gap goes to the ledger only if **all three** hold:
 
-### 6. Sequencing constraints not in the doc
-"Anything that must NOT run before something else that the doc doesn't say?
-E.g. does the lint rule land before or after the migration it enforces?"
+- **Unanswerable from evidence**: Step 1 found nothing, or found sources that
+  contradict each other with no way to tell which wins.
+- **Decision-changing**: a different answer changes a task (exists or not,
+  its scope, its order), a gate, a risk class, or behavior a user, customer or
+  caller can observe.
+- **Costly to get wrong**: fixing a wrong answer later costs more than
+  changing one parameter.
 
-### 7. Vocabulary
-Every project-specific term an agent could misread goes to CONTEXT.md with a
-one-line definition. "The doc says 'god-files' — your threshold is 800 lines
-post-split, 1,500 to qualify for splitting. Recording that."
+**Business rules are decisions by default**, even when a default looks
+obvious: pricing, tax, rounding, currency, eligibility, limits and quotas,
+retention and deletion periods, permissions and roles, notification rules,
+legally meaningful wording. "What's usual" is not evidence about *this*
+business. These rows are what keeps the loop from inventing a rule.
 
-### 8. Budget and blast tolerance
-"If the loop goes sideways overnight, what is the acceptable worst case?
-That sets MAX_TURNS, per-run budget, and where I put `review` instead of
-`auto`."
+Everything else is resolved (Step 1) or a preference the linters already
+answer.
+
+## Step 3 — Write the rows
+
+`.agent/DECISIONS.md`, one row per decision, the ledger table last in the file:
+
+```
+| id | question | options | default | impact | status | answer |
+|---|---|---|---|---|---|---|
+| D-01 | VAT rounding: per line or per invoice total? | per-line / per-invoice | per-invoice | p3-12, p3-14: invoice totals, PDF | open | |
+| D-02 | Keep or drop the legacy CSV export? | keep / drop after migration / drop now | keep | p3-20 exists or not | open | |
+```
+
+- **question** — answerable in one line, with no context outside the row.
+- **options** — exhaustive and mutually exclusive, separated by ` / ` (never
+  `|`, which would break the table).
+- **default** — your recommendation, and you must be willing to defend it. If
+  there is no defensible default, say so in the PLAN-SUMMARY and order the row
+  first.
+- **impact** — which tasks change and how: the owner prioritizes by this.
+- **status** — `open` until answered; `answered` with `answer` filled (an
+  empty answer means the default was accepted); `deferred` when the owner
+  chooses not to decide now.
+
+Tag rows mentally as **structural** (changes which tasks exist, their scope,
+order or risk — answer before emission, or emit with the default and say so)
+or **rule-level** (changes what the code computes — the loop reads the answer
+at run time, so it can stay open through emission). Put structural rows
+first.
+
+## Step 4 — Ask once
+
+One message, three parts:
+
+1. **Setup** — queue mode (local / github / gitlab, with your recommendation
+   and why), integration branch, anything about the run itself.
+2. **Decisions** — the rows, ordered by impact, each with its default.
+3. **How to answer** — "reply inline (`D-01: per-line`), say *defaults are
+   fine*, or edit `.agent/DECISIONS.md` directly. Anything you leave open
+   becomes *deferred* at `agent approve`: implemented with the recommended
+   default, marked indicative, and listed in the final PR."
+
+Then wait. One reply is the norm. If the reply opens a genuinely new decision,
+add it and ask once more, in one follow-up batch — never a third time.
+
+## Step 5 — Apply
+
+- Update each row (`answered` + `answer`), restate it in one line in the chat,
+  and never re-ask it — re-asking a settled question destroys trust.
+- Structural answers reshape the emission; rule-level answers bind the tasks
+  that list the row in `decisions:`.
+- Vocabulary answers go to `CONTEXT.md`.
+
+## The scan — what to look for in Phase 1
+
+Use this taxonomy as a checklist when reading the document. Each hit is either
+resolved (Step 1) or becomes a row (Steps 2–3). Early categories invalidate
+later ones.
+
+1. **Contradictions** — doc vs repo, doc vs doc. ("The doc says raw inline
+   queries are house style, and also that react-query becomes the standard.")
+   The repo often says which one is winning; when it doesn't, it's a row.
+2. **Irreversibles hiding inside items** — scan for verbs that destroy:
+   delete, remove, purge, rewrite, rotate, squash, force. These are `owner`
+   regardless; the row, if any, is about the auto-able alternative ("move to
+   `_trash/` for review instead?").
+3. **Boundaries** — keep/discard, this-or-that, naming. "The handful of
+   living docs" is not something an agent can evaluate at 3am: resolve it into
+   a list or a rule a script can apply, or make it a row.
+4. **Gates** — for every would-be task: what command proves it, and the
+   bad-faith test. Almost always resolvable from the repo.
+5. **Sizing and batch boundaries** — the repo's structure usually draws them
+   (one module, one route group). Resolvable.
+6. **Sequencing constraints** not in the doc — dependencies, migrations
+   before code, lint rule before or after the migration it enforces.
+7. **Business rules** — every computed number, every limit, every "who may".
+   Rows by default.
+8. **Vocabulary** — project terms an agent could misread → `CONTEXT.md`.
+9. **Budget and blast tolerance** — acceptable worst case overnight; sets
+   which tasks get `sensitive:` and how many skeptics. Ask only if the
+   document's stakes are unclear.
 
 ## What NOT to ask
 
-- Anything answered in the document. Quote it back if you need confirmation,
-  don't ask it as an open question.
-- Anything the repo answers. Read the repo first; asking the user what
-  `package.json` contains is wasted goodwill.
-- Preferences that don't change any task ("do you prefer 2-space indent") —
-  the codebase and its linters answer these.
+- Anything answered in the document or the repo. Quote it in Auto-resolved.
+- Preferences that don't change any task ("2-space indent?") — the codebase
+  and its linters answer these.
 - Permission for things the rubric already forbids. Reversibility-D is
   `owner`; do not ask "are you SURE you don't want the agent to run
   filter-repo?" The question itself invites a bad answer.
+- Anything one at a time.
 
 ## CONTEXT.md maintenance
 
 Create at repo root if absent. Format: one `## Term` heading + one-paragraph
 definition, alphabetical. Append terms as they surface; never delete existing
 entries (other sessions may rely on them). This file is read by every future
-grilling session AND may be referenced by emitted tasks — it is the shared
-vocabulary that keeps five developers' triage sessions consistent.
+triage session — chain mode included — AND may be referenced by emitted tasks:
+it is the shared vocabulary that keeps triage sessions consistent.

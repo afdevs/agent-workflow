@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
-# autorun-queue.sh — work a queue/ of compiled tasks unattended, across usage windows.
+# autorun-queue.sh — l'orchestrateur : travaille une queue de tâches compilées, sans
+# surveillance, à travers les fenêtres d'usage, entre les DEUX seules portes humaines.
 #
-# Runs only risk:auto tasks whose deps are done. Gates every task. Parks failures
-# on their own branch and continues to the next task. Sleeps through rate limits.
+#   porte 1 (avant)  décisions + plan approuvés      → `agent approve`, vérifié ici
+#   entre les deux   tout avance au vert, sans humain :
+#                      graphe topologique → N worktrees en parallèle → implémentation
+#                      → gate shell → sceptique(s) qui doivent échouer à réfuter
+#                      → vérification de bout en bout (verify:) → intégration (merge
+#                      train + gate rejoué) → push contrôlé + PR empilé
+#                      → fin de vague : gate d'intégration (build + test + smoke)
+#                      → enchaînement automatique de la vague suivante
+#   porte 2 (après)  PR final ouvert automatiquement : la revue humaine
 #
-# Requires: bash 4+, GNU date, jq, timeout, git, claude.
+# Seule escalade en cours de route : slice-review — une vague qui ne se vérifie pas.
+# Le reste (échec, limite d'usage, budget, crash) se gère seul : parking sur
+# parked/<id>, sommeil jusqu'au reset, plafonds, reprise des worktrees.
+#
+# Requiert : bash 3.2+, git, claude ; jq ou python3 ; timeout et GNU date conseillés.
 
 set -uo pipefail
 
@@ -24,16 +36,26 @@ run_to() { local d="$1"; shift; if [[ -n "$TIMEOUT_BIN" ]]; then "$TIMEOUT_BIN" 
 HAS_JQ=1; command -v jq >/dev/null 2>&1 || HAS_JQ=0
 # ────────────────────────────────────────────────────────────────────────────
 
+_self="${BASH_SOURCE[0]}"
+while [[ -L "$_self" ]]; do _l="$(readlink "$_self")"; [[ "$_l" == /* ]] && _self="$_l" || _self="$(dirname "$_self")/$_l"; done
+HERE="$(cd "$(dirname "$_self")" && pwd)"
+
+# Tout est relatif à la racine du worktree d'intégration, d'où que l'on lance.
+_root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "pas dans un dépôt git" >&2; exit 1; }
+cd "$_root" || exit 1
+
 QUEUE_MODE="${QUEUE_MODE:-local}"   # local | github | gitlab
 QUEUE_DIR="${QUEUE_DIR:-.agent/queue}"
 STATE_DIR="${STATE_DIR:-.agent/run}"
 INBOX="${INBOX:-.agent/HUMAN-INBOX.md}"
+# shellcheck source=lib/common.sh
+source "$HERE/lib/common.sh"
 
 MODEL="${MODEL:-sonnet}"
-MAX_TURNS="${MAX_TURNS:-40}"
+MAX_TURNS="${MAX_TURNS:-150}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-2}"          # per task, before parking it
 CONSEC_FAIL_LIMIT="${CONSEC_FAIL_LIMIT:-3}" # consecutive parked tasks -> stop (systemic failure)
-BUDGET_PER_RUN="${BUDGET_PER_RUN:-3.00}"
+BUDGET_PER_RUN="${BUDGET_PER_RUN:-5.00}"
 BUDGET_TOTAL="${BUDGET_TOTAL:-40.00}"
 RUN_TIMEOUT="${RUN_TIMEOUT:-30m}"
 DEFAULT_BACKOFF="${DEFAULT_BACKOFF:-300}"
@@ -42,46 +64,51 @@ RESET_BUFFER="${RESET_BUFFER:-90}"
 ALLOWED_TOOLS="${ALLOWED_TOOLS:-Read,Write,Edit,Glob,Grep,Bash}"
 DISALLOWED_TOOLS="${DISALLOWED_TOOLS:-Bash(git push:*),Bash(git filter-repo:*),Bash(git reset:*),Bash(git rebase:*),Bash(rm:*),Bash(git rm:*),Bash(supabase:*),WebFetch}"
 
-# Profil Claude Code utilisé par la boucle. Par défaut : le profil par défaut de
-# Claude Code, quel que soit le CLAUDE_CONFIG_DIR exporté par le shell appelant —
-# une boucle non surveillée doit dépendre de sa config, pas du terminal qui la
-# lance. AGENT_CLAUDE_CONFIG_DIR permet d'en choisir explicitement un autre
-# (ex. ~/.claude-work) : c'est le seul moyen d'épingler le compte dont le quota
-# sera dépensé, et donc la dashboard à surveiller.
-AGENT_CLAUDE_CONFIG_DIR="${AGENT_CLAUDE_CONFIG_DIR:-}"
-PROFILE_NOTE=""
-if [[ -n "$AGENT_CLAUDE_CONFIG_DIR" ]]; then
-  [[ -d "$AGENT_CLAUDE_CONFIG_DIR" ]] || {
-    echo "AGENT_CLAUDE_CONFIG_DIR introuvable: $AGENT_CLAUDE_CONFIG_DIR" >&2; exit 1; }
-  export CLAUDE_CONFIG_DIR="$AGENT_CLAUDE_CONFIG_DIR"
-else
-  # Ne pas hériter en silence : le shell qui lance la boucle est souvent une
-  # session Claude Code, qui exporte son propre CLAUDE_CONFIG_DIR.
-  [[ -n "${CLAUDE_CONFIG_DIR:-}" ]] && PROFILE_NOTE="⚠ CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR hérité du shell — ignoré, profil par défaut utilisé (AGENT_CLAUDE_CONFIG_DIR pour l'épingler)"
-  unset CLAUDE_CONFIG_DIR
-fi
+# ─── parallélisme & intégration ──────────────────────────────────────────────
+PARALLEL="${PARALLEL:-2}"                  # tâches simultanées, chacune dans son worktree
+[[ "$PARALLEL" =~ ^[1-9][0-9]*$ ]] || { echo "PARALLEL doit être un entier ≥ 1 (reçu : $PARALLEL)" >&2; exit 1; }
+GATE_TIMEOUT="${GATE_TIMEOUT:-15m}"
+SETUP_TIMEOUT="${SETUP_TIMEOUT:-20m}"      # installation des dépendances d'un worktree
+INTEGRATION_TIMEOUT="${INTEGRATION_TIMEOUT:-30m}"
+MAX_CONFLICT_RETRIES="${MAX_CONFLICT_RETRIES:-1}"  # conflit au merge → relancée sur la nouvelle base
+TICK="${TICK:-5}"                          # secondes entre deux tours de l'ordonnanceur
+# ─── auto-revue : des sceptiques qui doivent échouer à réfuter ───────────────
+SKEPTIC_MODEL="${SKEPTIC_MODEL:-$MODEL}"
+SKEPTIC_TURNS="${SKEPTIC_TURNS:-40}"
+SKEPTIC_TIMEOUT="${SKEPTIC_TIMEOUT:-15m}"
+MAX_REVIEW_ROUNDS="${MAX_REVIEW_ROUNDS:-2}" # tours de correction avant parking avec les constats
+# ─── vérification de bout en bout (champ verify:) ────────────────────────────
+VERIFY_MODEL="${VERIFY_MODEL:-$MODEL}"
+VERIFY_TURNS="${VERIFY_TURNS:-60}"
+VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-20m}"
+VERIFY_STRICT="${VERIFY_STRICT:-0}"        # 1 : « impossible à exercer ici » compte comme un échec
+# ─── enchaînement des vagues ─────────────────────────────────────────────────
+CHAIN_MODEL="${CHAIN_MODEL:-$MODEL}"
+CHAIN_TURNS="${CHAIN_TURNS:-120}"
+CHAIN_TIMEOUT="${CHAIN_TIMEOUT:-45m}"
+REVIEW_TOOLS="Read,Glob,Grep,Bash"         # relecteurs : jamais Write/Edit
 
-claude_account() { # -> "email (org)" | "unknown"
-  local j mail org
-  j="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/}"; j="${j:-$HOME/}.claude.json"
-  [[ -r "$j" ]] || { echo unknown; return; }
-  # .claude.json est pretty-printed : tolérer les espaces autour du ':'
-  mail=$(grep -oE '"emailAddress"[[:space:]]*:[[:space:]]*"[^"]*"'     "$j" | head -n1 | cut -d'"' -f4)
-  org=$( grep -oE '"organizationName"[[:space:]]*:[[:space:]]*"[^"]*"' "$j" | head -n1 | cut -d'"' -f4)
-  echo "${mail:-unknown}${org:+ ($org)}"
-}
+if ! resolve_claude_profile; then
+  echo "AGENT_CLAUDE_CONFIG_DIR introuvable: $AGENT_CLAUDE_CONFIG_DIR" >&2; exit 1
+fi
 
 LOG="$STATE_DIR/queue.log"
 COST_FILE="$STATE_DIR/cost_usd"
 OUT_JSON="$STATE_DIR/last.json"
 OUT_ERR="$STATE_DIR/last.err"
+RL_FILE="$STATE_DIR/rl_until"
+WT_ROOT="$(wt_root)"
+INT_WT="$WT_ROOT/_integration"
+INTEGRATION_BRANCH="$(current_branch)"
+RUN_DIR="$STATE_DIR/logs/_orchestrator"
+LAST_JSON=""; LAST_ERR=""
 
-mkdir -p "$STATE_DIR/state"
+mkdir -p "$STATE_DIR"/{state,workers,result,base,attempts,resume,crashes,conflicts,review,verify,indicative,pr,waves,locks,logs} "$RUN_DIR"
 [[ -f "$COST_FILE" ]] || echo "0" > "$COST_FILE"
-[[ -f "$INBOX" ]] || printf '# Human inbox\n\nTasks the agent could not or must not do.\n\n' > "$INBOX"
+[[ -f "$INBOX" ]] || { mkdir -p "$(dirname "$INBOX")"; printf '# Human inbox\n\nTasks the agent could not or must not do.\n\n' > "$INBOX"; }
 
-log() { printf '[%s] %s\n' "$(date -u '+%m-%d %H:%M:%SZ')" "$*" | tee -a "$LOG"; }
-trap 'log "interrupted"; exit 130' INT TERM
+LOG_TAG=""
+log() { printf '[%s] %s%s\n' "$(date -u '+%m-%d %H:%M:%SZ')" "${LOG_TAG:+[$LOG_TAG] }" "$*" | tee -a "$LOG"; }
 
 for b in claude git; do command -v "$b" >/dev/null || { echo "missing: $b" >&2; exit 1; }; done
 [[ -z "$TIMEOUT_BIN" ]] && log "⚠ no timeout binary (macOS: brew install coreutils) — stuck agents won't be killed"
@@ -92,7 +119,7 @@ if (( ! HAS_JQ )); then
 fi
 fallback_local() { # fallback_local <reason>
   log "⚠ QUEUE_MODE=$QUEUE_MODE unavailable: $1"
-  if [[ -d "$QUEUE_DIR" ]] && ls "$QUEUE_DIR"/[0-9]*.md >/dev/null 2>&1; then
+  if [[ -d "$QUEUE_DIR" ]] && [[ -n "$(queue_files)" ]]; then
     log "⚠ FALLING BACK to QUEUE_MODE=local ($QUEUE_DIR/). Issue tracking will NOT be updated this run."
     QUEUE_MODE=local
   else
@@ -111,54 +138,59 @@ case "$QUEUE_MODE" in
   *) echo "bad QUEUE_MODE: $QUEUE_MODE (local|github|gitlab)" >&2; exit 1 ;;
 esac
 
-# --------------------------------------------------------------- frontmatter ---
-fm() { # fm <file> <key> — value may contain colons
-  sed -n '2,/^---$/p' "$1" | grep -m1 "^$2:" | sed "s/^$2: *//; s/ *\$//"
-}
-status_of() { local s="$STATE_DIR/state/$1"; [[ -f "$s" ]] && cat "$s" || echo pending; }
-set_status() { echo "$2" > "$STATE_DIR/state/$1"; }
+# Un seul runner par dépôt : deux ordonnanceurs sur le même état se marchent dessus.
+if _p="$(runner_pid)" && [[ -n "$_p" && "$_p" != "$$" ]]; then
+  echo "un runner tourne déjà sur ce dépôt (pid $_p) — agent status" >&2; exit 1
+fi
+echo $$ > "$STATE_DIR/runner.pid"
 
 # ---- task source abstraction: local files vs github vs gitlab issues ----
 # fetch_tasks: materialize every candidate task as a file in $STATE_DIR/tasks/
 # and echo its path + platform ref. Issue modes cache issue number/iid per id.
+# Labels agent-auto ET agent-review : les tâches review s'exécutent désormais
+# sans humain (sous sceptiques renforcés) ; seules les owner restent à la porte finale.
 fetch_tasks() {
   mkdir -p "$STATE_DIR/tasks"
+  local label
   case "$QUEUE_MODE" in
     local)
-      local f; for f in "$QUEUE_DIR"/[0-9]*.md; do [[ -e "$f" ]] && echo "$f"; done ;;
+      queue_files ;;
     github)
-      gh issue list --label agent-auto --state open --limit 200 \
-        --json number,body -q '.[] | @base64' | while read -r row; do
-        local n b p
-        n=$(echo "$row" | base64 -d | jq -r .number)
-        b=$(echo "$row" | base64 -d | jq -r .body)
-        p="$STATE_DIR/tasks/gh-$n.md"; printf '%s\n' "$b" > "$p"
-        echo "$(fm "$p" id)" > "$STATE_DIR/tasks/ref-gh-$n" 2>/dev/null || true
-        echo "$n" > "$STATE_DIR/tasks/num-$(fm "$p" id)" 2>/dev/null || true
-        echo "$p"
+      for label in agent-auto agent-review; do
+        gh issue list --label "$label" --state open --limit 200 \
+          --json number,body -q '.[] | @base64' | while read -r row; do
+          local n b p
+          n=$(echo "$row" | base64 -d | jq -r .number)
+          b=$(echo "$row" | base64 -d | jq -r .body)
+          p="$STATE_DIR/tasks/gh-$n.md"; printf '%s\n' "$b" > "$p"
+          echo "$(fm "$p" id)" > "$STATE_DIR/tasks/ref-gh-$n" 2>/dev/null || true
+          echo "$n" > "$STATE_DIR/tasks/num-$(fm "$p" id)" 2>/dev/null || true
+          echo "$p"
+        done
       done ;;
     gitlab)
-      glab issue list --label agent-auto --output json 2>/dev/null \
-        | jq -r '.[] | @base64' | while read -r row; do
-        local n b p
-        n=$(echo "$row" | base64 -d | jq -r .iid)
-        b=$(echo "$row" | base64 -d | jq -r .description)
-        p="$STATE_DIR/tasks/gl-$n.md"; printf '%s\n' "$b" > "$p"
-        echo "$n" > "$STATE_DIR/tasks/num-$(fm "$p" id)" 2>/dev/null || true
-        echo "$p"
+      for label in agent-auto agent-review; do
+        glab issue list --label "$label" --output json 2>/dev/null \
+          | jq -r '.[] | @base64' | while read -r row; do
+          local n b p
+          n=$(echo "$row" | base64 -d | jq -r .iid)
+          b=$(echo "$row" | base64 -d | jq -r .description)
+          p="$STATE_DIR/tasks/gl-$n.md"; printf '%s\n' "$b" > "$p"
+          echo "$n" > "$STATE_DIR/tasks/num-$(fm "$p" id)" 2>/dev/null || true
+          echo "$p"
+        done
       done ;;
   esac
+}
+# Les issues ne se relisent pas à chaque tour (5 s) : liste mise en cache,
+# rechargée au démarrage et après l'enchaînement d'une vague.
+load_tasks() {
+  [[ "$QUEUE_MODE" == local ]] && { TASK_LIST_FILE=""; return 0; }
+  fetch_tasks > "$STATE_DIR/tasks.lst.tmp" && mv -f "$STATE_DIR/tasks.lst.tmp" "$STATE_DIR/tasks.lst"
+  TASK_LIST_FILE="$STATE_DIR/tasks.lst"
 }
 
 issue_num() { cat "$STATE_DIR/tasks/num-$1" 2>/dev/null || true; }
-
-report_done() { # report_done <id> <summary>
-  local n; n="$(issue_num "$1")"
-  case "$QUEUE_MODE" in
-    github) [[ -n "$n" ]] && { gh issue comment "$n" --body "✅ Gate passed. $2" >/dev/null; gh issue close "$n" >/dev/null; } ;;
-    gitlab) [[ -n "$n" ]] && { glab issue note "$n" -m "✅ Gate passed. $2" >/dev/null; glab issue close "$n" >/dev/null; } ;;
-  esac
-}
 
 report_parked() { # report_parked <id> <reason> — inbox entry already written
   local n tail_log; n="$(issue_num "$1")"
@@ -177,52 +209,49 @@ $tail_log
   esac
 }
 
-deps_met() {
-  local deps; deps="$(fm "$1" deps)"
-  [[ -z "$deps" ]] && return 0
-  local d
-  for d in ${deps//,/ }; do
-    [[ "$(status_of "${d// /}")" == "done" ]] || return 1
-  done
-  return 0
-}
-
-next_task() {
-  local f
-  for f in $(fetch_tasks); do
-    [[ -e "$f" ]] || continue
-    [[ "$(fm "$f" risk)" == "auto" ]] || continue
-    [[ "$(status_of "$(fm "$f" id)")" == "pending" ]] || continue
-    deps_met "$f" || continue
-    echo "$f"; return 0
-  done
-  return 1
-}
-
-park() { # park <file> <id> <reason>
-  local base="$4"
-  set_status "$2" blocked
-  { echo "## $(fm "$1" id) — $(fm "$1" title)"
-    echo "- **Reason:** $3"
-    echo "- **Task:** \`$1\`"
-    if [[ -n "$base" && "$(git rev-parse HEAD)" != "$base" ]]; then
-      git branch -f "parked/$2" >/dev/null 2>&1
-      git reset --hard "$base" >/dev/null 2>&1
-      echo "- **Work preserved on:** \`parked/$2\` (main line reset clean)"
-    fi
-    echo "- **Log tail:**"
-    echo '```'; tail -n 15 "$OUT_ERR" 2>/dev/null; echo '```'
-    echo
-  } >> "$INBOX"
-  log "PARKED $2 — $3"
-}
-
 # ------------------------------------------------------------- rate limiting ---
+# Le CLI émet un rate_limit_event informatif sur CHAQUE flux, y compris sain :
+#   {"type":"rate_limit_event","rate_limit_info":{"status":"allowed",
+#    "resetsAt":1788450000,"rateLimitType":"five_hour",...}}
+# Chercher le simple mot "rate limit" là-dedans transformait toute sortie non
+# nulle — run planté, --max-turns épuisé — en fausse limite d'usage : sommeil
+# inutile puis re-course complète, facturée et non décomptée des tentatives.
+# On détecte donc l'ÉTAT de la limite, jamais le mot.
+RL_EVENT=""      # rate_limit_info fautif repéré par is_rate_limited, s'il y en a
 is_rate_limited() {
-  grep -qiE "session limit|usage limit|weekly limit|rate.?limit|limit reached|429|resets [0-9]{1,2}:[0-9]{2}" <<<"$1"
+  local blob="$1" ev st
+  RL_EVENT=""
+  # 1. signal structuré : un rate_limit_info dont le status n'est pas "allowed"
+  while IFS= read -r ev; do
+    st=$(grep -oE '"status"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$ev" \
+         | head -n1 | grep -oE '"[^"]*"$' | tr -d '"')
+    if [[ -n "$st" && "$st" != "allowed" ]]; then RL_EVENT="$ev"; return 0; fi
+  done < <(grep -oE '"rate_limit_info"[[:space:]]*:[[:space:]]*\{[^}]*\}' <<<"$blob")
+  # 2. message en clair du CLI / de l'API. Volontairement PAS "rate.?limit" :
+  #    ce motif matche "rateLimitType", présent dans tout flux sain.
+  grep -qiE "usage limit reached|session limit reached|weekly limit reached|\
+limit will reset|too many requests|\"(status|code)\"[[:space:]]*:[[:space:]]*429" <<<"$blob"
 }
 seconds_until_reset() {
-  local stamp target now
+  local blob="${RL_EVENT:-$1}" stamp target now epoch
+  # 1. le flux porte le reset exact en epoch unix : "resetsAt":1788450000
+  #    (pas besoin de GNU date pour ce chemin)
+  epoch=$(grep -oE '"resets?_?[Aa]t"[[:space:]]*:[[:space:]]*"?[0-9]{10,13}"?' <<<"$blob" \
+          | head -n1 | grep -oE '[0-9]{10,13}')
+  if [[ -n "$epoch" ]]; then
+    (( ${#epoch} >= 13 )) && epoch=$(( epoch / 1000 ))   # millisecondes → secondes
+    now=$(date -u +%s)
+    (( epoch > now )) && { echo $(( epoch - now + RESET_BUFFER )); return 0; }
+  fi
+  # 1b. forme texte du CLI : "Claude AI usage limit reached|1788450000"
+  epoch=$(grep -oiE '(limit reached|will reset)[^0-9]{0,4}[0-9]{10,13}' <<<"$1" \
+          | head -n1 | grep -oE '[0-9]{10,13}')
+  if [[ -n "$epoch" ]]; then
+    (( ${#epoch} >= 13 )) && epoch=$(( epoch / 1000 ))
+    now=$(date -u +%s)
+    (( epoch > now )) && { echo $(( epoch - now + RESET_BUFFER )); return 0; }
+  fi
+  # 2. repli sur la forme humaine : "resets 5pm" / "resets at 14:30"
   stamp=$(grep -oiE 'resets?[[:space:]]+(at[[:space:]]+)?[0-9]{1,2}(:[0-9]{2})?[[:space:]]*(am|pm)?' <<<"$1" \
           | head -n1 | grep -oiE '[0-9]{1,2}(:[0-9]{2})?[[:space:]]*(am|pm)?$' | tr -d ' ')
   [[ -z "$stamp" ]] && return 1
@@ -233,6 +262,14 @@ seconds_until_reset() {
   now=$("$DATE_BIN" -u +%s); (( target <= now )) && target=$("$DATE_BIN" -u -d "tomorrow $stamp" +%s)
   echo $(( target - now + RESET_BUFFER ))
 }
+# Pourquoi le CLI s'est arrêté, d'après l'event result : max_turns, max_budget…
+run_failure_reason() { # run_failure_reason [json] — défaut : la dernière course
+  local r f="${1:-$OUT_JSON}"
+  r=$(grep '"type":"result"' "$f" 2>/dev/null | tail -n1 \
+      | grep -oE '"(terminal_reason|subtype)"[[:space:]]*:[[:space:]]*"[^"]+"' \
+      | head -n1 | grep -oE '"[^"]+"$' | tr -d '"')
+  echo "${r:-inconnu}"
+}
 sleep_until() {
   local s="$1" end
   (( s > MAX_BACKOFF )) && s=$MAX_BACKOFF
@@ -242,15 +279,35 @@ sleep_until() {
   else
     log "sleeping ${s}s"
   fi
-  while (( $(date +%s) < end )); do sleep 30; done
+  # Par pas de 30 s au plus, en relisant l'horloge : une mise en veille du
+  # portable ne rallonge pas l'attente.
+  local r
+  while (( (r = end - $(date +%s)) > 0 )); do sleep $(( r < 30 ? r : 30 )); done
 }
+# Fenêtre partagée : quand un worker touche la limite, les autres ne relancent
+# pas une course vouée au même mur, et l'ordonnanceur ne lance rien de neuf.
+note_rate_limit() { # note_rate_limit <secondes>
+  local s="$1" upto cur
+  (( s > MAX_BACKOFF )) && s=$MAX_BACKOFF
+  upto=$(( $(date +%s) + s ))
+  lock rl
+  cur="$(cat "$RL_FILE" 2>/dev/null || echo 0)"
+  (( upto > cur )) && echo "$upto" > "$RL_FILE"
+  unlock rl
+}
+rl_left() { local u; u="$(cat "$RL_FILE" 2>/dev/null || echo 0)"; echo $(( u - $(date +%s) )); }
+
+# Verrous mkdir (portables, flock n'existe pas sur macOS) — tenus quelques ms.
+lock() { local d="$STATE_DIR/locks/$1" i=0; while ! mkdir "$d" 2>/dev/null; do sleep 0.2; i=$(( i + 1 )); (( i > 150 )) && { rmdir "$d" 2>/dev/null; i=0; }; done; }
+unlock() { rmdir "$STATE_DIR/locks/$1" 2>/dev/null; }
+
 budget_left() { awk -v s="$(cat "$COST_FILE")" -v c="$BUDGET_TOTAL" 'BEGIN{exit !(s<c)}'; }
-record_cost() {
-  local c
+record_cost() { # record_cost [json] — toute course terminée coûte, réussie ou non
+  local c src="${1:-$OUT_JSON}"
   if (( HAS_JQ )); then
-    c=$(grep '"type":"result"' "$OUT_JSON" 2>/dev/null | tail -n1 | jq -r '.total_cost_usd // .cost_usd // 0' 2>/dev/null)
+    c=$(grep '"type":"result"' "$src" 2>/dev/null | tail -n1 | jq -r '.total_cost_usd // .cost_usd // 0' 2>/dev/null)
   elif command -v python3 >/dev/null 2>&1; then
-    c=$(python3 - "$OUT_JSON" <<'PY' 2>/dev/null
+    c=$(python3 - "$src" <<'PY' 2>/dev/null
 import json,sys
 c=0
 for line in open(sys.argv[1]):
@@ -264,122 +321,1135 @@ PY
     c=0
   fi
   [[ "$c" == "null" || -z "$c" ]] && c=0
-  awk -v a="$(cat "$COST_FILE")" -v b="$c" 'BEGIN{printf "%.4f", a+b}' > "$COST_FILE.tmp"
-  mv "$COST_FILE.tmp" "$COST_FILE"
+  lock cost   # plusieurs workers écrivent ce total
+  awk -v a="$(cat "$COST_FILE")" -v b="$c" 'BEGIN{printf "%.4f", a+b}' > "$COST_FILE.tmp.$$"
+  mv "$COST_FILE.tmp.$$" "$COST_FILE"
+  unlock cost
   log "cost \$$c | total \$$(cat "$COST_FILE")"
 }
 
-# ---------------------------------------------------------------- main loop ----
-log "=== queue start | mode=$QUEUE_MODE | model=$MODEL | profile=${CLAUDE_CONFIG_DIR:-default} | account=$(claude_account) ==="
-[[ -n "$PROFILE_NOTE" ]] && log "$PROFILE_NOTE"
+# Le dernier message de l'agent. On le lit plutôt que le flux brut : les verdicts
+# d'exemple de la charte, lus par l'agent, transitent dans le flux et seraient
+# pris pour le vrai.
+result_text() { # result_text <json>
+  if (( HAS_JQ )); then
+    grep '"type":"result"' "$1" 2>/dev/null | tail -n1 | jq -r '.result // .text // empty' 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$1" <<'PY' 2>/dev/null
+import json,sys
+out=""
+for line in open(sys.argv[1]):
+    try: d=json.loads(line)
+    except Exception: continue
+    if d.get("type")=="result": out=d.get("result") or d.get("text") or ""
+print(out)
+PY
+  fi
+}
+# Le mot en capitales après « CLÉ: » sur la DERNIÈRE ligne qui le porte.
+verdict_of() { # verdict_of <texte> <CLÉ>
+  printf '%s\n' "$1" | tr -d '*`' | grep -E "^[[:space:]>]*$2:" | tail -n1 \
+    | sed -E "s/^[[:space:]>]*$2:[[:space:]]*([A-Z_]+).*/\1/"
+}
+verdict_rest() { # verdict_rest <texte> <CLÉ> — ce qui suit le mot du verdict
+  printf '%s\n' "$1" | tr -d '*`' | grep -E "^[[:space:]>]*$2:" | tail -n1 \
+    | sed -E "s/^[[:space:]>]*$2:[[:space:]]*[A-Z_]+[[:space:]—:-]*//"
+}
 
-# Park the non-auto tasks into the inbox once, up front (local mode only;
-# issue modes fetch only agent-auto by label).
-[[ "$QUEUE_MODE" == "local" ]] && for f in "$QUEUE_DIR"/[0-9]*.md; do
-  [[ -e "$f" ]] || continue
-  r="$(fm "$f" risk)"; id="$(fm "$f" id)"
-  [[ "$r" == "auto" ]] && continue
-  [[ "$(status_of "$id")" == "pending" ]] || continue
-  set_status "$id" "needs-human"
-  printf '## %s — %s\n- **Risk:** %s (not run unattended)\n- **Task:** `%s`\n\n' \
-    "$id" "$(fm "$f" title)" "$r" "$f" >> "$INBOX"
-done
+# ------------------------------------------------------------ une course ---
+# run_agent <nom> <cwd> <modèle> <tours> <timeout> <outils> <prompt>
+#   → code de sortie de claude ; 75 = budget total épuisé (rien lancé).
+# Les limites d'usage s'attendent ICI : jamais décomptées des tentatives.
+run_agent() {
+  local name="$1" cwd="$2" model="$3" turns="$4" tmo="$5" tools="$6" prompt="$7"
+  local json="$RUN_DIR/$name.json" err="$RUN_DIR/$name.err" rc w left streak=0 combined
+  mkdir -p "$RUN_DIR"
+  while :; do
+    left="$(rl_left)"; (( left > 0 )) && sleep_until "$left"
+    budget_left || return 75
+    ln -sfn "$PWD/$json" "$STATE_DIR/last.json" 2>/dev/null
+    ( cd "$cwd" && run_to "$tmo" claude -p "$prompt" \
+        --model "$model" --output-format stream-json --verbose \
+        --allowedTools "$tools" --disallowedTools "$DISALLOWED_TOOLS" \
+        --max-turns "$turns" --max-budget-usd "$BUDGET_PER_RUN" ) >"$json" 2>"$err"
+    rc=$?
+    LAST_JSON="$json"; LAST_ERR="$err"; OUT_JSON="$json"; OUT_ERR="$err"
+    combined="$(cat "$json" "$err" 2>/dev/null)"
+    if (( rc != 0 )) && is_rate_limited "$combined"; then
+      log "usage limit hit ($name)"
+      if w=$(seconds_until_reset "$combined"); then
+        streak=0
+      else
+        streak=$(( streak + 1 ))
+        w=$(( DEFAULT_BACKOFF * (1 << (streak > 1 ? streak - 1 : 0)) ))
+        (( w > MAX_BACKOFF )) && w=$MAX_BACKOFF
+        log "reset time unparseable → backoff ${w}s (tentative $streak — s'allonge tant que la limite persiste)"
+      fi
+      note_rate_limit "$w"
+      sleep_until "$w"
+      continue                 # a rate limit is not a failed attempt
+    fi
+    record_cost "$json"
+    return "$rc"
+  done
+}
+explain_failure() { # explain_failure <rc> <timeout> — pose FAIL_REASON
+  FAIL_REASON=""
+  if (( $1 == 124 )); then FAIL_REASON="timeout après $2"; log "timeout after $2"; return; fi
+  FAIL_REASON="$(run_failure_reason "$LAST_JSON")"
+  log "agent exited $1 — $FAIL_REASON"
+  case "$FAIL_REASON" in
+    max_turns|error_max_turns)
+      log "  ↳ MAX_TURNS=$MAX_TURNS épuisé — ce n'est PAS une limite d'usage ; relever MAX_TURNS" ;;
+    max_budget|error_max_budget)
+      log "  ↳ BUDGET_PER_RUN=\$$BUDGET_PER_RUN atteint sur cette course — relever BUDGET_PER_RUN" ;;
+  esac
+}
+
+# --------------------------------------------------------------- worktrees ---
+task_branch() { echo "$TASK_PREFIX/$1"; }
+
+# Dépendances d'un worktree : rejouées seulement quand les lockfiles changent.
+setup_wt() { # setup_wt <dir>
+  local d="$1" cmd fp mk
+  cmd="$(worktree_setup_cmd)"; [[ -z "$cmd" ]] && return 0
+  mk="$d/$STATE_DIR/.setup"
+  fp="$(git -C "$d" ls-files -s -- package.json package-lock.json pnpm-lock.yaml yarn.lock bun.lockb bun.lock 2>/dev/null | git hash-object --stdin)"
+  [[ -f "$mk" && "$(cat "$mk")" == "$fp" ]] && return 0
+  mkdir -p "$d/$STATE_DIR"
+  log "installation ($(basename "$d")) : $cmd"
+  if ( cd "$d" && run_to "$SETUP_TIMEOUT" bash -c "$cmd" ) >"$d/$STATE_DIR/setup.log" 2>&1; then
+    echo "$fp" > "$mk"; return 0
+  fi
+  return 1
+}
+run_gate() { # run_gate <dir> <gate> <log>
+  { echo "\$ $2"; ( cd "$1" && run_to "$GATE_TIMEOUT" bash -c "$2" ); } >"$3" 2>&1
+}
+# Après un gate, le worktree revient exactement à HEAD : le travail de l'agent
+# est déjà commité, tout le reste (couverture, snapshots, formatage) est du
+# produit de gate — ni à commiter, ni à reprocher au relecteur suivant.
+settle_wt() { git -C "$1" reset -q --hard HEAD; git -C "$1" clean -qfd -e "$STATE_DIR"; }
+# Un relecteur observe, il ne corrige pas : tout ce qu'il a changé est annulé.
+restore_wt() { # restore_wt <wt> <sha-avant> <qui>
+  local wt="$1" pre="$2"
+  if [[ "$(git -C "$wt" rev-parse HEAD)" == "$pre" ]] \
+     && [[ -z "$(git -C "$wt" status --porcelain --untracked-files=normal)" ]]; then return 0; fi
+  log "⚠ $3 a laissé des modifications dans le worktree — annulées (un relecteur ne corrige pas)"
+  git -C "$wt" reset -q --hard "$pre" && git -C "$wt" clean -qfd -e "$STATE_DIR"
+}
+# L'agent a oublié de commiter : ne rien perdre, et que le sceptique le voie.
+commit_leftovers() { # commit_leftovers <wt> <id> <log-erreur>
+  [[ -n "$(git -C "$1" status --porcelain --untracked-files=normal)" ]] || return 0
+  git -C "$1" add -A >/dev/null 2>&1
+  if git -C "$1" commit -q -m "wip($2): changements laissés non commités par l'agent" >"$3" 2>&1; then
+    log "changements non commités par l'agent → commit wip"; return 0
+  fi
+  return 1
+}
+# Le fichier de tâche tel que l'agent le lit, DANS son worktree (local : le
+# fichier commité ; issues : une copie sous run/, ignoré par git).
+stage_task() { # stage_task <task> <wt> → chemin relatif au worktree
+  if [[ "$1" != /* && -f "$2/$1" ]] && cmp -s "$1" "$2/$1"; then echo "$1"; return; fi
+  mkdir -p "$2/$STATE_DIR"; cp "$1" "$2/$STATE_DIR/task.md"; echo "$STATE_DIR/task.md"
+}
+review_package() { # review_package <wt> <base> — commits, fichiers, diff complet
+  local ex1=":(exclude)$INBOX" ex2=":(exclude)$STATE_DIR"
+  echo "# Review package — $(git -C "$1" rev-parse --abbrev-ref HEAD)"
+  echo
+  echo "Runner-owned paths are excluded below ($INBOX, $STATE_DIR/)."
+  echo; echo "## Commits"; git -C "$1" log --oneline "$2"..HEAD
+  echo; echo "## Files changed"; git -C "$1" diff --stat "$2"..HEAD -- . "$ex1" "$ex2"
+  echo; echo "## Full diff"; git -C "$1" diff -U10 "$2"..HEAD -- . "$ex1" "$ex2"
+}
+
+# Le nombre de sceptiques : explicite (skeptics:), sinon d'après la sensibilité
+# (argent, sécurité…) et le risque. Tous doivent échouer à réfuter.
+skeptic_count() { # skeptic_count <task>
+  local n risk sens
+  n="$(fm "$1" skeptics)"; risk="$(fm "$1" risk)"; sens="$(fm "$1" sensitive)"
+  if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+    if [[ -n "$sens" && "$sens" != "-" ]]; then n="$SKEPTICS_SENSITIVE"
+    elif [[ "$risk" == review ]]; then n="$SKEPTICS_REVIEW"
+    else n="$SKEPTICS_DEFAULT"; fi
+  fi
+  (( n < 1 )) && n=1; (( n > 5 )) && n=5
+  echo "$n"
+}
+# Une lentille par sceptique : intégrité d'abord, puis chaque sensibilité
+# déclarée, puis les cas limites — des angles différents, des angles morts moins corrélés.
+skeptic_lenses() { # skeptic_lenses <task> <n>
+  local all="integrity" s k=0 out=""
+  for s in $(fm "$1" sensitive | tr ',;[:upper:]' '  [:lower:]'); do
+    [[ "$s" == "-" ]] && continue
+    case " $all " in *" $s "*) ;; *) all="$all $s" ;; esac
+  done
+  case " $all " in *" edge-cases "*) ;; *) all="$all edge-cases" ;; esac
+  while (( k < $2 )); do
+    for s in $all; do (( k < $2 )) || break; out="$out $s"; k=$(( k + 1 )); done
+  done
+  echo "${out# }"
+}
+
+# ----------------------------------------------------------------- prompts ---
+strip_fm() { awk 'NR == 1 && /^---$/ { fm = 1; next } fm && /^---$/ { fm = 0; next } !fm' "$1"; }
+rules_block() { # les règles communes à l'implémenteur et au correcteur
+  local dec="$1"
+  if [[ -n "$dec" ]]; then
+    cat <<EOF
+
+## Decisions this task depends on (.agent/DECISIONS.md)
+$dec
+
+An ANSWERED decision is binding: implement exactly that.
+An UNANSWERED decision is neither a blocker nor yours to decide:
+- implement the path PARAMETRICALLY: the rule lives in one named, documented
+  parameter (config value, constant, strategy) defaulting to the recommended
+  default, so the owner's final answer is a one-line change, not a rewrite;
+- mark every site that depends on it with a comment
+  \`INDICATIVE(<id>): <what is assumed>\`, and name the tests that pin the
+  default "... (indicative, <id>)";
+- never present the default as the decided rule (docs, UI text, commit message).
+EOF
+  fi
+  cat <<EOF
+
+## Business rules — never guess, never stall
+Never invent a business rule (pricing, tax, rounding, eligibility, limits, quotas,
+retention, permissions, legally meaningful wording). If you hit one that nothing
+above answers: implement it parametrically with the most conservative
+placeholder, mark it \`INDICATIVE(NEW): <the question>\`, add to your $PROGRESS
+entry one line
+  DECISION-NEEDED: <question> | <options> | <your recommended default>
+and keep going. A missing rule never stops the task.
+
+## Record
+Append to $PROGRESS: what you did, files touched, decisions applied,
+indicative points, and anything the next agent needs. Write for someone with
+zero memory of this session.
+
+## The only reason to stop early
+The task requires something on its NEVER list. Then write the blocker to
+$PROGRESS and stop immediately. Do not improvise around it.
+EOF
+}
+impl_prompt() { # impl_prompt <branche> <task-rel> <gate> <décisions> <notes>
+  cat <<EOF
+You are running autonomously in a dedicated git worktree — your current
+directory — on branch $1. No human will answer questions: never ask for
+confirmation, never end by offering to do more. Decide and act.
+
+Your task is defined in: $2
+Read it. Do ONLY that task, completely. Verify with its gate: $3
+Commit your work on this branch with a descriptive message. Never push and
+never switch branches: the orchestrator reviews, integrates and pushes.
+$5
+EOF
+  rules_block "$4"
+}
+fix_prompt() { # fix_prompt <branche> <task-rel> <gate> <décisions> <constats-rel>
+  cat <<EOF
+You are running autonomously in a dedicated git worktree — your current
+directory — on branch $1. No human will answer questions.
+
+Your task is defined in: $2 (gate: $3)
+Your work on it did not survive an independent challenge. The findings are in:
+$5
+Fix every finding marked Blocking — or, for a failed gate or end-to-end check,
+the failure it describes. Change nothing else: Minor findings are recorded on
+purpose and are not yours to fix. The task's NEVER list and its decisions bind
+you exactly as before. Commit your fixes on this branch; never push.
+EOF
+  rules_block "$4"
+}
+skeptic_prompt() { # skeptic_prompt <lens> <k> <n> <task-rel> <gate> <décisions>
+  strip_fm "$SKEPTIC_CHARTER"
+  cat <<EOF
+
+---
+
+## This challenge
+- Skeptic $2 of $3. Your lens: **$1** (see "Lenses" above).
+- Task definition: $4
+- Review package (commits, changed files, full diff): $STATE_DIR/review/package.md
+- Gate that already passed: \`$5\`
+- Decisions the task depends on:
+${6:-  (none)}
+
+You did not write this code and you owe it nothing. Your entire final response
+is saved verbatim as the findings document: write the findings markdown, then
+the VERDICT line last, with nothing after it.
+EOF
+}
+verify_prompt() { # verify_prompt <scénario> <task-rel>
+  strip_fm "$VERIFY_SKILL_FILE"
+  cat <<EOF
+
+---
+
+## This verification — unattended, no human will answer
+- Scenario to demonstrate: $1
+- Task: $2
+- You are in the task's git worktree; the code under test is the committed HEAD.
+- Observe, never fix: do not modify tracked files and do not commit.
+
+Your entire final response is saved as the verification report. End it with
+exactly one VERIFY line, last, as the skill describes.
+EOF
+}
+chain_prompt() { # chain_prompt <vague-précédente> <vague>
+  cat <<EOF
+You are running the doc-triage skill in CHAIN MODE — unattended: no human will
+answer. The skill is copied at $STATE_DIR/doc-triage/ (SKILL.md, references/,
+assets/). Read SKILL.md, then its "Chain mode" section, and follow it exactly.
+
+- Wave $1 is integrated and verified: integration gate green (build + test + smoke).
+- Triage wave $2 as planned in $WAVES, grounded in the repository as it is NOW.
+- $DECISIONS: answered rows bind. You may not ask anything: every new genuine
+  decision becomes a row with status \`deferred\` and a recommended default,
+  and the tasks that depend on it list it in \`decisions:\`.
+- Emit tasks into $QUEUE_DIR/ with \`wave: $2\`, ids unique across the whole queue.
+- Update $WAVES (wave $2 → queued) and append a "Wave $2" section to $PLAN_SUMMARY.
+- Commit everything on this branch. Never push.
+
+Finish with exactly one line, last, nothing after it:
+CHAIN: QUEUED <n>       n tasks emitted for wave $2
+CHAIN: NONE             no planned wave remains
+CHAIN: ESCALATE <why>   this slice cannot be triaged without a human (one line why)
+EOF
+}
+
+# ----------------------------------------------------------------- worker ---
+# Un worker = une tâche, dans son worktree, en sous-shell d'arrière-plan. Il ne
+# parle à l'orchestrateur que par fichiers : run/result/<id> = « issue␟raison␟constats ».
+result() { # result <id> ready|park|requeue <raison> [constats]
+  printf '%s%s%s%s%s\n' "$2" "$US" "$3" "$US" "${4:-}" > "$STATE_DIR/result/$1.tmp.$$"
+  mv -f "$STATE_DIR/result/$1.tmp.$$" "$STATE_DIR/result/$1"
+}
+
+# Les sceptiques, un par un, arrêt au premier qui réfute. → 0 | 1 (CHALLENGE_FINDINGS) | 75
+challenge() { # challenge <id> <task> <task-rel> <wt> <base> <gate> <décisions> <tour>
+  local id="$1" task="$2" trel="$3" wt="$4" base="$5" gate="$6" dec="$7" round="$8"
+  local n lenses lens k=0 out text v pre rc tries
+  n="$(skeptic_count "$task")"; lenses="$(skeptic_lenses "$task" "$n")"
+  mkdir -p "$wt/$STATE_DIR/review"
+  review_package "$wt" "$base" > "$wt/$STATE_DIR/review/package.md"
+  for lens in $lenses; do
+    k=$(( k + 1 )); out="$RUN_DIR/skeptic$k-r$round.md"; tries=0
+    while :; do
+      tries=$(( tries + 1 ))
+      pre="$(git -C "$wt" rev-parse HEAD)"
+      log "sceptique $k/$n — lentille $lens"
+      run_agent "skeptic$k-r$round" "$wt" "$SKEPTIC_MODEL" "$SKEPTIC_TURNS" "$SKEPTIC_TIMEOUT" \
+        "$REVIEW_TOOLS" "$(skeptic_prompt "$lens" "$k" "$n" "$trel" "$gate" "$dec")"
+      rc=$?
+      (( rc == 75 )) && return 75
+      restore_wt "$wt" "$pre" "le sceptique $k"
+      text="$(result_text "$LAST_JSON")"
+      if (( rc != 0 )) && (( tries < 2 )); then
+        explain_failure "$rc" "$SKEPTIC_TIMEOUT"; log "sceptique $k sans verdict — relance"; continue
+      fi
+      break
+    done
+    # (pas d'apostrophe dans un ${…:-…} : bash 3.2 y ouvre une quote)
+    [[ -n "$text" ]] || text="(aucun texte : le sceptique n'a pas abouti, rc=$rc)"
+    printf '%s\n' "$text" > "$out"
+    v="$(verdict_of "$text" VERDICT)"
+    if [[ "$v" == NOT_REFUTED ]]; then
+      log "✔ sceptique $k/$n ($lens) : non réfutée"
+    else
+      log "✘ sceptique $k/$n ($lens) : ${v:-aucun verdict lisible → réfutée (fail closed)}"
+      CHALLENGE_FINDINGS="$out"; return 1
+    fi
+  done
+  echo "$n/$n non réfutée ($(echo "$lenses" | tr ' ' ',')), $round correction(s)" > "$STATE_DIR/review/$id"
+  return 0
+}
+
+# La vérification de bout en bout du champ verify:. → 0 | 1 (VERIFY_FINDINGS) | 75
+verify_e2e() { # verify_e2e <id> <task-rel> <wt> <scénario> <tour>
+  local id="$1" trel="$2" wt="$3" scen="$4" round="$5" pre rc text v why out="$RUN_DIR/verify-r$5.md"
+  pre="$(git -C "$wt" rev-parse HEAD)"
+  log "vérification de bout en bout : $scen"
+  run_agent "verify-r$round" "$wt" "$VERIFY_MODEL" "$VERIFY_TURNS" "$VERIFY_TIMEOUT" \
+    "$REVIEW_TOOLS" "$(verify_prompt "$scen" "$trel")"
+  rc=$?
+  (( rc == 75 )) && return 75
+  restore_wt "$wt" "$pre" "le vérificateur"
+  text="$(result_text "$LAST_JSON")"
+  printf '%s\n' "${text:-(aucun rapport, rc=$rc)}" > "$out"
+  v="$(verdict_of "$text" VERIFY)"; why="$(verdict_rest "$text" VERIFY)"
+  if (( rc != 0 )) && [[ -z "$v" ]]; then
+    explain_failure "$rc" "$VERIFY_TIMEOUT"; v=BLOCKED; why="le vérificateur n'a pas abouti ($FAIL_REASON)"
+  fi
+  case "$v" in
+    PASS) echo "PASS" > "$STATE_DIR/verify/$id"; log "✔ vérifiée de bout en bout"; return 0 ;;
+    BLOCKED)
+      if ! is_on "$VERIFY_STRICT"; then
+        echo "BLOCKED: ${why:-sans raison}" > "$STATE_DIR/verify/$id"
+        log "⚠ vérification impossible ici (${why:-?}) — dette signalée à la porte finale"; return 0
+      fi ;;
+  esac
+  log "✘ vérification : ${v:-aucun verdict lisible} ${why:+— $why}"
+  VERIFY_FINDINGS="$out"; return 1
+}
+
+worker() { # worker <id> <task> <wt>
+  local id="$1" task="$2" wt="$3"
+  local br gate scen base trel dec notes phase attempt rounds=0 rc findings="" kind="" glog cerr committed
+  LOG_TAG="$id"; RUN_DIR="$STATE_DIR/logs/$id"; mkdir -p "$RUN_DIR" "$wt/$STATE_DIR"
+  br="$(task_branch "$id")"; gate="$(fm "$task" gate)"; scen="$(fm "$task" verify)"
+  [[ "$scen" == "-" ]] && scen=""
+  base="$(cat "$STATE_DIR/base/$id" 2>/dev/null || git -C "$wt" merge-base HEAD "$INTEGRATION_BRANCH")"
+  attempt="$(cat "$STATE_DIR/attempts/$id" 2>/dev/null || echo 0)"
+  trel="$(stage_task "$task" "$wt")"
+  decisions_block "$task" > "$RUN_DIR/decisions.txt"; dec="$(cat "$RUN_DIR/decisions.txt")"
+  if [[ -n "${INDICATIVE_IDS// /}" ]]; then echo "${INDICATIVE_IDS# }" > "$STATE_DIR/indicative/$id"
+  else rm -f "$STATE_DIR/indicative/$id"; fi
+
+  if ! setup_wt "$wt"; then
+    result "$id" park "installation du worktree en échec ($(worktree_setup_cmd)) — voir $wt/$STATE_DIR/setup.log"; return
+  fi
+  notes=""
+  [[ -f "$STATE_DIR/resume/$id" ]] && notes="$notes
+This worktree may hold partial work from an interrupted attempt: start with
+git status and git log, and build on what is sound."
+  git show-ref --verify --quiet "refs/heads/parked/$id" && notes="$notes
+A previous attempt was parked on branch parked/$id (see .agent/HUMAN-INBOX.md
+for why). Inspect it (git log/diff parked/$id) and reuse what is good."
+  git show-ref --verify --quiet "refs/heads/prior/$id" && notes="$notes
+A previous attempt conflicted with work integrated meanwhile and was set aside
+as prior/$id. Redo it on top of the current code, reusing what still applies."
+
+  phase=impl
+  while :; do
+    case "$phase" in
+      impl)
+        attempt=$(( attempt + 1 )); echo "$attempt" > "$STATE_DIR/attempts/$id"
+        if (( attempt > MAX_ATTEMPTS )); then
+          result "$id" park "failed gate or agent after $MAX_ATTEMPTS attempts"; return
+        fi
+        log "implémentation (tentative $attempt/$MAX_ATTEMPTS)"
+        run_agent "impl-a$attempt" "$wt" "$MODEL" "$MAX_TURNS" "$RUN_TIMEOUT" "$ALLOWED_TOOLS" \
+          "$(impl_prompt "$br" "$trel" "$gate" "$dec" "$notes")"
+        rc=$?
+        (( rc == 75 )) && { result "$id" requeue "budget cap \$$BUDGET_TOTAL reached"; return; }
+        if (( rc != 0 )); then
+          explain_failure "$rc" "$RUN_TIMEOUT"
+          notes="$notes
+Your previous attempt on this task ended before finishing ($FAIL_REASON)."
+          continue
+        fi
+        phase=check ;;
+      fix)
+        rounds=$(( rounds + 1 ))
+        if (( rounds > MAX_REVIEW_ROUNDS )); then
+          result "$id" park "toujours en échec après $MAX_REVIEW_ROUNDS tour(s) de correction — dernier constat : $kind" "$findings"; return
+        fi
+        cp "$findings" "$wt/$STATE_DIR/findings.md"
+        log "correction (tour $rounds/$MAX_REVIEW_ROUNDS)"
+        run_agent "fix-r$rounds" "$wt" "$MODEL" "$MAX_TURNS" "$RUN_TIMEOUT" "$ALLOWED_TOOLS" \
+          "$(fix_prompt "$br" "$trel" "$gate" "$dec" "$STATE_DIR/findings.md")"
+        rc=$?
+        (( rc == 75 )) && { result "$id" requeue "budget cap \$$BUDGET_TOTAL reached"; return; }
+        if (( rc != 0 )); then
+          explain_failure "$rc" "$RUN_TIMEOUT"
+          result "$id" park "le correcteur n'a pas abouti au tour $rounds ($FAIL_REASON)" "$findings"; return
+        fi
+        phase=check ;;
+      check)
+        # Worktree « imposé » : l'agent ne quitte pas sa branche.
+        if [[ "$(git -C "$wt" symbolic-ref --short -q HEAD)" != "$br" ]]; then
+          log "✘ l'agent a quitté sa branche $br — retour forcé"
+          git -C "$wt" checkout -q "$br" 2>/dev/null \
+            || { result "$id" park "worktree sorti de sa branche $br, retour impossible"; return; }
+        fi
+        glog="$RUN_DIR/gate-a$attempt-r$rounds.log"
+        cerr="$RUN_DIR/leftovers.err"; committed=1
+        if ! commit_leftovers "$wt" "$id" "$cerr"; then
+          committed=0
+          { echo "Your changes were left uncommitted, and the project's git hooks"
+            echo "refused to commit them:"; cat "$cerr"; } > "$glog"
+        elif run_gate "$wt" "$gate" "$glog"; then
+          settle_wt "$wt"
+          log "✔ gate"
+          challenge "$id" "$task" "$trel" "$wt" "$base" "$gate" "$dec" "$rounds"; rc=$?
+          (( rc == 75 )) && { result "$id" requeue "budget cap \$$BUDGET_TOTAL reached"; return; }
+          if (( rc == 1 )); then findings="$CHALLENGE_FINDINGS"; kind="sceptique"; phase=fix; continue; fi
+          if [[ -n "$scen" ]]; then
+            verify_e2e "$id" "$trel" "$wt" "$scen" "$rounds"; rc=$?
+            (( rc == 75 )) && { result "$id" requeue "budget cap \$$BUDGET_TOTAL reached"; return; }
+            if (( rc == 1 )); then findings="$VERIFY_FINDINGS"; kind="vérification e2e"; phase=fix; continue; fi
+          else
+            echo "—" > "$STATE_DIR/verify/$id"
+          fi
+          result "$id" ready "gate, $(cat "$STATE_DIR/review/$id")${scen:+, vérif. e2e $(cat "$STATE_DIR/verify/$id")}"
+          return
+        fi
+        # Gate rouge : à l'implémentation, c'est une tentative ratée ; après une
+        # correction, c'est un constat de plus pour le tour suivant. (Si les hooks
+        # ont refusé le commit, le travail reste en place pour la tentative suivante.)
+        (( committed )) && settle_wt "$wt"
+        mkdir -p "$wt/$STATE_DIR"; cp "$glog" "$wt/$STATE_DIR/gate.log"
+        if (( rounds == 0 )); then
+          log "✘ gate failed (attempt $attempt/$MAX_ATTEMPTS)"
+          notes="$notes
+Your previous attempt failed its gate. Its output is in $STATE_DIR/gate.log."
+          phase=impl
+        else
+          log "✘ gate rouge après la correction $rounds"
+          findings="$RUN_DIR/gate-findings-r$rounds.md"; kind="gate"
+          { echo "# Gate failed after fix round $rounds — Blocking"; echo
+            echo "The gate \`$gate\` must pass. Its output:"; echo; echo '```'; tail -n 80 "$glog"; echo '```'; } > "$findings"
+          phase=fix
+        fi ;;
+    esac
+  done
+}
+
+# ------------------------------------------------------- orchestrateur : git ---
+# .agent/run/ n'est jamais suivi (info/exclude : rien à commiter chez l'utilisateur),
+# et PROGRESS.md fusionne en union : N agents y ajoutent en parallèle.
+prepare_repo() {
+  local gd; gd="$(git rev-parse --git-common-dir)"
+  mkdir -p "$gd/info"
+  grep -qxF "/$STATE_DIR/" "$gd/info/exclude" 2>/dev/null || echo "/$STATE_DIR/" >> "$gd/info/exclude"
+  grep -qxF "$PROGRESS merge=union" "$gd/info/attributes" 2>/dev/null || echo "$PROGRESS merge=union" >> "$gd/info/attributes"
+  case "$WT_ROOT/" in "$PWD"/*)   # WT_ROOT forcé dans le dépôt : invisible pour git
+    grep -qxF "/${WT_ROOT#"$PWD"/}/" "$gd/info/exclude" || echo "/${WT_ROOT#"$PWD"/}/" >> "$gd/info/exclude" ;;
+  esac
+  if git ls-files --error-unmatch "$STATE_DIR" >/dev/null 2>&1; then
+    log "⚠ $STATE_DIR était suivi par git — retiré de l'index (fichiers conservés)"
+    git rm -r -q --cached "$STATE_DIR" >/dev/null 2>&1 || true
+  fi
+}
+# L'orchestrateur commite lui-même ce qu'il écrit dans .agent/ : le checkout
+# d'intégration reste propre, et les worktrees voient l'état à jour.
+sync_runner_files() { # sync_runner_files <message>
+  local p=("$AGENT_DIR")
+  [[ -e CONTEXT.md ]] && p+=(CONTEXT.md)
+  [[ -n "$(git status --porcelain --untracked-files=all -- "${p[@]}" ":(exclude)$STATE_DIR" 2>/dev/null)" ]] || return 0
+  git add -A -- "${p[@]}" ":(exclude)$STATE_DIR" >/dev/null 2>&1
+  if git commit -q -m "chore(agent): $1" -- "${p[@]}" ":(exclude)$STATE_DIR" >>"$LOG" 2>&1; then
+    log "commit de suivi : $1"
+  else
+    log "⚠ commit de suivi refusé (hooks ?) — .agent/ reste modifié"
+  fi
+}
+# Toute modification d'un fichier suivi hors .agent/ dans le checkout
+# d'intégration vient d'ailleurs que de l'orchestrateur : un agent sorti de son
+# worktree, ou un humain. (Les non-suivis — .DS_Store, fichiers d'IDE — ne
+# corrompent pas une avance rapide ; une collision de chemin la ferait échouer
+# proprement.)
+foreign_writes() {
+  git status --porcelain --untracked-files=no 2>/dev/null \
+    | awk -v ad="$AGENT_DIR/" '{ p = substr($0, 4); gsub(/^"|"$/, "", p) }
+                               index(p, ad) != 1 && p != "CONTEXT.md" { print p }' | head -n 10 | tr '\n' ' '
+}
+# Le worktree d'intégration : détaché, réutilisé (dépendances incluses), jamais
+# le checkout de l'utilisateur — un merge raté s'y jette sans reset chez lui.
+int_checkout() { # int_checkout <sha>
+  if ! git -C "$INT_WT" rev-parse --git-dir >/dev/null 2>&1; then
+    git worktree prune
+    [[ -e "$INT_WT" ]] && { log "✘ $INT_WT existe mais n'est pas un worktree — déplace-le"; return 1; }
+    mkdir -p "$WT_ROOT"
+    git worktree add -q --detach "$INT_WT" "$1" >>"$LOG" 2>&1 || return 1
+  fi
+  git -C "$INT_WT" merge --abort >/dev/null 2>&1
+  git -C "$INT_WT" reset -q --hard >/dev/null 2>&1
+  git -C "$INT_WT" clean -qfd -e "$STATE_DIR" >/dev/null 2>&1
+  git -C "$INT_WT" checkout -q --detach "$1" || return 1
+  setup_wt "$INT_WT"
+}
+# Le merge train, une branche à la fois : fusion dans le worktree d'intégration,
+# gate rejoué si d'autres travaux ont atterri entre-temps, puis avance rapide
+# du checkout d'intégration. → 0 | 2 conflit | 3 gate intégré rouge | 4 panne
+merge_branch() { # merge_branch <branche> <message> <gate|""> <base> <log> [hook-avant-ff]
+  local br="$1" msg="$2" gate="$3" base="$4" mlog="$5" hook="${6:-}" head sha try
+  for try in 1 2; do
+    if [[ "$(current_branch)" != "$INTEGRATION_BRANCH" ]]; then
+      log "✘ le checkout du run n'est plus sur $INTEGRATION_BRANCH ($(current_branch || echo détaché)) — rien n'est avancé"
+      return 4
+    fi
+    sync_runner_files "état du run avant intégration de $br"
+    head="$(git rev-parse HEAD)"
+    int_checkout "$head" || { log "✘ worktree d'intégration inutilisable"; return 4; }
+    if ! git -C "$INT_WT" merge -q --no-ff --no-edit -m "$msg" "$br" >"$mlog" 2>&1; then
+      git -C "$INT_WT" merge --abort >/dev/null 2>&1
+      return 2
+    fi
+    if [[ -n "$gate" && "$base" != "$head" ]]; then
+      log "gate rejoué sur le résultat intégré (du travail a atterri depuis le départ)"
+      run_gate "$INT_WT" "$gate" "$mlog.gate" || return 3
+    fi
+    sha="$(git -C "$INT_WT" rev-parse HEAD)"
+    [[ -n "$hook" ]] && "$hook"
+    if git merge -q --ff-only "$sha" >>"$mlog" 2>&1; then return 0; fi
+    log "⚠ avance rapide refusée (le checkout d'intégration a bougé ou est sale) — nouvel essai"
+  done
+  return 4
+}
+
+# ------------------------------------------------- push contrôlé, PR empilés ---
+PR_ON=0
+start_prs() { # pousse la branche d'intégration : les PR empilés s'y adossent
+  PR_ON=0
+  [[ "$PR_MODE_EFF" == off ]] && { log "PR désactivés (pr_mode=off)"; return; }
+  pr_platform_init
+  if [[ "$_PR_PLATFORM" == none ]]; then
+    log "⚠ pr_mode=$PR_MODE_EFF mais pas de gh/glab authentifié pour '$PUSH_REMOTE' — aucun PR, aucun push"; return
+  fi
+  if push_branch "$INTEGRATION_BRANCH" >>"$LOG" 2>&1; then PR_ON=1; log "branche d'intégration poussée : $PUSH_REMOTE/$INTEGRATION_BRANCH"
+  else log "⚠ push de $INTEGRATION_BRANCH impossible — PR désactivés pour ce run"; fi
+}
+task_pr_body() { # task_pr_body <id>
+  local id="$1" f; f="$(task_file "$id")"
+  echo "**$(fm "$f" title)** — \`$f\`"
+  echo
+  echo "- Risque : \`$(fm "$f" risk)\` · gate : \`$(fm "$f" gate)\`"
+  echo "- Sceptiques : $(cat "$STATE_DIR/review/$id" 2>/dev/null || echo '—')"
+  echo "- Vérification e2e : $(cat "$STATE_DIR/verify/$id" 2>/dev/null || echo '—')"
+  [[ -s "$STATE_DIR/indicative/$id" ]] && echo "- ⚠ Sorties **indicatives** — décisions non tranchées : $(cat "$STATE_DIR/indicative/$id")"
+  echo
+  echo "_PR empilé sur \`$INTEGRATION_BRANCH\` par l'orchestrateur : il se marque fusionné"
+  echo "quand la tâche est intégrée. La revue humaine se fait sur le PR final (porte 2)._"
+}
+CUR_ID=""
+report_done() { # report_done <id> <summary> — appelé AVANT l'avance de la branche d'intégration
+  local id="$1" n url="" br
+  br="$(task_branch "$id")"
+  if (( PR_ON )) && [[ "$PR_MODE_EFF" == stacked ]]; then
+    # La base distante d'abord (commits de suivi compris) : le PR ne montre que la tâche.
+    push_branch "$INTEGRATION_BRANCH" >>"$LOG" 2>&1 || log "⚠ push de $INTEGRATION_BRANCH refusé"
+    if push_branch "$br" >>"$LOG" 2>&1; then
+      task_pr_body "$id" > "$STATE_DIR/logs/$id/pr.md"
+      url="$(pr_open "$INTEGRATION_BRANCH" "$br" "[$id] $(fm "$(task_file "$id")" title)" "$STATE_DIR/logs/$id/pr.md")"
+      if [[ -n "$url" ]]; then echo "$url" > "$STATE_DIR/pr/$id"; log "PR empilé : $url"
+      else log "⚠ PR non ouvert pour $id"; fi
+    else
+      log "⚠ push de $br impossible — pas de PR pour $id"
+    fi
+  fi
+  n="$(issue_num "$id")"
+  case "$QUEUE_MODE" in
+    github) [[ -n "$n" ]] && { gh issue comment "$n" --body "✅ Gate passed. $2${url:+ PR: $url}" >/dev/null; gh issue close "$n" >/dev/null; } ;;
+    gitlab) [[ -n "$n" ]] && { glab issue note "$n" -m "✅ Gate passed. $2${url:+ MR: $url}" >/dev/null; glab issue close "$n" >/dev/null; } ;;
+  esac
+}
+_report_hook() { report_done "$CUR_ID" "$CUR_SUMMARY"; }
+
+# Les DECISION-NEEDED que l'agent a consignés rejoignent le registre, en
+# « deferred » : personne ne peut répondre en cours de run, la porte 2 les montrera.
+harvest_decisions() { # harvest_decisions <id> <base> <sha>
+  local id="$1" k=0 line q o d rid
+  while IFS= read -r line; do
+    line="${line#*DECISION-NEEDED:}"
+    IFS='|' read -r q o d <<<"$line"
+    q="$(echo "$q" | sed 's/^ *//; s/ *$//')"; o="$(echo "$o" | sed 's/^ *//; s/ *$//')"; d="$(echo "$d" | sed 's/^ *//; s/ *$//')"
+    [[ -z "$q" ]] && continue
+    k=$(( k + 1 )); rid="D-$id-$k"
+    [[ -n "$(dec_row "$rid")" ]] && continue
+    [[ -f "$DECISIONS" ]] || cp "$TEMPLATES_DIR/DECISIONS.md" "$DECISIONS" 2>/dev/null \
+      || printf '# Decisions\n\n| id | question | options | default | impact | status | answer |\n|---|---|---|---|---|---|---|\n' > "$DECISIONS"
+    dec_append "$rid" "$q" "${o:-?}" "${d:-?}" "soulevée par $id en cours de run" deferred
+    printf '%s\n' "$(cat "$STATE_DIR/indicative/$id" 2>/dev/null) $rid" | sed 's/^ //' > "$STATE_DIR/indicative/$id.tmp" \
+      && mv -f "$STATE_DIR/indicative/$id.tmp" "$STATE_DIR/indicative/$id"
+    log "décision soulevée → $rid (deferred) : $q"
+  done < <(git diff "$2" "$3" -- "$PROGRESS" 2>/dev/null | grep '^+' | grep 'DECISION-NEEDED:')
+}
+dec_append() { # dec_append <id> <question> <options> <défaut> <impact> <statut> — insère après la dernière ligne du registre
+  local row
+  row="| $1 | $(echo "$2" | tr '|' '/') | $(echo "$3" | tr '|' '/') | $(echo "$4" | tr '|' '/') | $5 | $6 | |"
+  awk -v row="$row" '
+    { lines[NR] = $0 }
+    /^[ \t]*\|/ { if (!intable) { intable = 1; isid = tolower($0) ~ /\|[ \t]*id[ \t]*\|/ } if (isid) last = NR; next }
+    { intable = 0 }
+    END { for (i = 1; i <= NR; i++) { print lines[i]; if (i == last) print row } if (!last) print row }
+  ' "$DECISIONS" > "$DECISIONS.tmp" && mv -f "$DECISIONS.tmp" "$DECISIONS"
+}
+
+# ---------------------------------------------------- orchestrateur : tâches ---
+consec_fails=0
+park_task() { # park_task <id> <raison> [constats]
+  local id="$1" reason="$2" findings="${3:-}" wt br f title last_err
+  wt="$WT_ROOT/$id"; br="$(task_branch "$id")"; f="$(task_file "$id")"; title="$(fm "$f" title)"
+  # Rien ne se perd : même le travail non commité part sur parked/<id>. (Le
+  # --no-verify ne vaut que pour ce commit de sauvegarde, jamais fusionné.)
+  if git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
+    if [[ -n "$(git -C "$wt" status --porcelain --untracked-files=normal)" ]]; then
+      git -C "$wt" add -A >/dev/null 2>&1
+      git -C "$wt" commit -q --no-verify -m "wip($id): parqué — travail non commité préservé" >/dev/null 2>&1
+    fi
+    git worktree remove --force "$wt" >/dev/null 2>&1
+  fi
+  git show-ref --verify --quiet "refs/heads/$br" && git branch -M "$br" "parked/$id" >/dev/null 2>&1
+  set_status "$id" blocked
+  last_err="$(ls -t "$STATE_DIR/logs/$id"/*.err 2>/dev/null | head -n1)"; OUT_ERR="${last_err:-$OUT_ERR}"
+  { echo "## $id — $title"
+    echo "- **Reason:** $reason"
+    echo "- **Task:** \`$f\`"
+    git show-ref --verify --quiet "refs/heads/parked/$id" && echo "- **Work preserved on:** \`parked/$id\` (la branche d'intégration n'a rien reçu)"
+    if [[ -n "$findings" && -s "$findings" ]]; then
+      echo "- **Constats :** \`$findings\`"
+      echo
+      sed -n '/^## Findings/,$p' "$findings" | head -n 60
+      [[ -n "$(sed -n '/^## Findings/,$p' "$findings")" ]] || head -n 40 "$findings"
+    else
+      echo "- **Log tail:**"
+      echo '```'; tail -n 15 "$OUT_ERR" 2>/dev/null; echo '```'
+    fi
+    echo
+  } >> "$INBOX"
+  sync_runner_files "inbox : $id parquée"
+  report_parked "$id" "$reason"
+  log "PARKED $id — $reason"
+  consec_fails=$(( consec_fails + 1 ))
+}
+
+running_workers() { local f n=0; for f in "$STATE_DIR"/workers/*; do [[ -e "$f" ]] && kill -0 "$(cat "$f")" 2>/dev/null && n=$(( n + 1 )); done; echo "$n"; }
+
+launch() { # launch <id> <task>
+  local id="$1" task="$2" wt br
+  wt="$WT_ROOT/$id"; br="$(task_branch "$id")"
+  if git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 && [[ "$(git -C "$wt" symbolic-ref --short -q HEAD)" == "$br" ]]; then
+    touch "$STATE_DIR/resume/$id"
+    log "▶ $id — reprise dans son worktree (travail précédent conservé)"
+  else
+    [[ -e "$wt" ]] && git worktree remove --force "$wt" >/dev/null 2>&1
+    git worktree prune
+    git show-ref --verify --quiet "refs/heads/$br" && git branch -M "$br" "prior/$id" >/dev/null 2>&1
+    mkdir -p "$WT_ROOT"
+    if ! git worktree add -q -b "$br" "$wt" HEAD >>"$LOG" 2>&1; then
+      park_task "$id" "création du worktree $wt impossible"; return
+    fi
+    git rev-parse HEAD > "$STATE_DIR/base/$id"
+    rm -f "$STATE_DIR/resume/$id"
+    log "▶ $id — $(fm "$task" title)   [$wt]"
+  fi
+  set_status "$id" running
+  rm -f "$STATE_DIR/result/$id"
+  ( trap - INT TERM EXIT; worker "$id" "$task" "$wt" ) &
+  echo $! > "$STATE_DIR/workers/$id"
+}
+
+handle_result() { # handle_result <id> [startup]
+  local id="$1" res="$STATE_DIR/result/$1" outcome reason findings n
+  if [[ ! -f "$res" ]]; then
+    if [[ -n "${2:-}" ]]; then        # orchestrateur mort avec lui : pas la faute de la tâche
+      set_status "$id" pending; log "↺ $id — reprise après interruption (worktree conservé)"; return
+    fi
+    n=$(( $(cat "$STATE_DIR/crashes/$id" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE_DIR/crashes/$id"
+    if (( n >= 2 )); then park_task "$id" "le worker est mort deux fois sans rendre de résultat"
+    else set_status "$id" pending; log "⚠ $id — worker mort sans résultat, reprise"; fi
+    return
+  fi
+  IFS="$US" read -r outcome reason findings < "$res"
+  rm -f "$res"
+  case "$outcome" in
+    ready)   set_status "$id" ready; log "◆ $id prête à intégrer — $reason" ;;
+    park)    park_task "$id" "$reason" "$findings" ;;
+    requeue) set_status "$id" pending; log "↺ $id remise en attente — $reason" ;;
+    *)       set_status "$id" pending; log "⚠ $id — résultat illisible '$outcome', reprise" ;;
+  esac
+}
+reap() {
+  local f id pid
+  for f in "$STATE_DIR"/workers/*; do
+    [[ -e "$f" ]] || continue
+    id="${f##*/}"; pid="$(cat "$f")"
+    kill -0 "$pid" 2>/dev/null && continue
+    wait "$pid" 2>/dev/null
+    rm -f "$f"
+    handle_result "$id"
+  done
+}
+# Reprise après crash : les workers encore vivants sont adoptés ; les autres
+# rendent leur résultat s'ils l'ont écrit, sinon la tâche reprend dans son worktree.
+recover() {
+  local sf id pid
+  for sf in "$STATE_DIR"/state/*; do
+    [[ -f "$sf" && "$(cat "$sf")" == running ]] || continue
+    id="${sf##*/}"; pid="$(cat "$STATE_DIR/workers/$id" 2>/dev/null)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then log "↺ $id — worker toujours vivant (pid $pid), adopté"; continue; fi
+    rm -f "$STATE_DIR/workers/$id"
+    handle_result "$id" startup
+  done
+}
+
+integrate() { # integrate <id> → 0 | 1 (parquée/relancée) | 4 panne systémique
+  local id="$1" task br gate base title rc mlog n
+  task="$(task_file "$id")"; br="$(task_branch "$id")"; gate="$(fm "$task" gate)"; title="$(fm "$task" title)"
+  base="$(cat "$STATE_DIR/base/$id" 2>/dev/null)"; mlog="$STATE_DIR/logs/$id/merge.log"
+  mkdir -p "$STATE_DIR/logs/$id"
+  CUR_ID="$id"; CUR_SUMMARY="$(cat "$STATE_DIR/review/$id" 2>/dev/null)"
+  local LOG_TAG="$id"
+  merge_branch "$br" "merge($id): $title" "$gate" "$base" "$mlog" _report_hook; rc=$?
+  case "$rc" in
+    0)
+      set_status "$id" done
+      consec_fails=0
+      harvest_decisions "$id" "$base" "$br"   # le diff de LA tâche, pas de tout ce qui a atterri
+      git worktree remove --force "$WT_ROOT/$id" >/dev/null 2>&1
+      git branch -q -d "$br" >/dev/null 2>&1
+      rm -f "$STATE_DIR/base/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/resume/$id" "$STATE_DIR/crashes/$id" "$STATE_DIR/conflicts/$id"
+      sync_runner_files "décisions soulevées par $id"
+      (( PR_ON )) && { push_branch "$INTEGRATION_BRANCH" >>"$LOG" 2>&1 || log "⚠ push de $INTEGRATION_BRANCH refusé"; }
+      log "✔ $id intégrée → $INTEGRATION_BRANCH @ $(git rev-parse --short HEAD)"
+      return 0 ;;
+    2)
+      n=$(( $(cat "$STATE_DIR/conflicts/$id" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE_DIR/conflicts/$id"
+      if (( n > MAX_CONFLICT_RETRIES )); then
+        park_task "$id" "conflit de fusion persistant avec le travail intégré ($mlog)"
+      else
+        # Un conflit n'est pas une faute de la tâche : relancée sur la base à jour,
+        # l'ancienne tentative gardée en prior/<id>, sans entamer ses tentatives.
+        git worktree remove --force "$WT_ROOT/$id" >/dev/null 2>&1
+        git branch -M "$br" "prior/$id" >/dev/null 2>&1
+        rm -f "$STATE_DIR/base/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/resume/$id"
+        set_status "$id" pending
+        log "↺ conflit de fusion — relancée sur la base à jour (travail précédent : prior/$id)"
+      fi
+      return 1 ;;
+    3)
+      park_task "$id" "gate rouge une fois intégrée — interaction avec une tâche voisine ($mlog.gate)"
+      return 1 ;;
+    *)
+      return 4 ;;
+  esac
+}
+integrate_ready() { # → 1 sur panne systémique
+  local id
+  for id in $(state_table | awk -F'\t' '$3 == "ready" { print $2 }'); do
+    integrate "$id"; [[ $? -eq 4 ]] && return 1
+  done
+  return 0
+}
+
+# ------------------------------------------------- vagues & portes ---
+escalate() { # escalate <sujet> <message> — la seule escalade en cours de route
+  { echo "## slice-review — $1"
+    echo "- **Quand :** $(date '+%F %H:%M')"
+    echo "- **Pourquoi :** $2"
+    echo "- **Que faire :** corrige (agent status, agent retry <id>, ou un commit sur \`$INTEGRATION_BRANCH\`), puis \`agent run\` — la boucle reprend où elle s'est arrêtée."
+    echo
+  } >> "$INBOX"
+  printf '%s — %s\n' "$1" "$2" > "$STATE_DIR/escalation"
+  sync_runner_files "escalade slice-review : $1"
+  log "⛔ ESCALADE slice-review — $1 : $2"
+}
+INTEGRATION_STEPS=0
+integration_declared() { local s; for s in build test smoke; do [[ -n "$(policy "integration_$s")" ]] && return 0; done; return 1; }
+integration_gate() { # integration_gate <libellé> — build + test + smoke sur la tête d'intégration
+  local step cmd fails=0 out="$STATE_DIR/logs/integration-$1.log" done_steps=""
+  INTEGRATION_STEPS=0
+  int_checkout "$(git rev-parse HEAD)" || { log "✘ worktree d'intégration inutilisable"; return 1; }
+  : > "$out"
+  for step in build test smoke; do
+    cmd="$(policy "integration_$step")"; [[ -z "$cmd" ]] && continue
+    INTEGRATION_STEPS=$(( INTEGRATION_STEPS + 1 ))
+    echo "### $step: $cmd" >> "$out"
+    if ( cd "$INT_WT" && run_to "$INTEGRATION_TIMEOUT" bash -c "$cmd" ) >>"$out" 2>&1; then
+      log "  ✔ intégration/$step"; done_steps="$done_steps+$step"
+    else
+      log "  ✘ intégration/$step : $cmd   (voir $out)"; fails=1
+    fi
+  done
+  if (( INTEGRATION_STEPS == 0 )); then
+    echo "non déclaré dans $GATES @ $(git rev-parse --short HEAD)" > "$STATE_DIR/integration.last"
+    log "  ⚠ aucun gate d'intégration déclaré dans $GATES — vague non vérifiée de bout en bout"
+  elif (( fails )); then
+    echo "ROUGE @ $(git rev-parse --short HEAD) — $out" > "$STATE_DIR/integration.last"
+  else
+    echo "vert (${done_steps#+}) @ $(git rev-parse --short HEAD)" > "$STATE_DIR/integration.last"
+  fi
+  return "$fails"
+}
+set_wave_status() { # set_wave_status <vague> <statut> — colonne status de WAVES.md
+  [[ -f "$WAVES" ]] || return 0
+  awk -F'|' -v w="$1" -v st="$2" 'BEGIN { OFS = "|" }
+    /^[ \t]*\|/ {
+      if (!hdr) { for (i = 2; i < NF; i++) { h = tolower($i); gsub(/[ \t]/, "", h); if (h == "wave" || h == "vague") wc = i; if (h == "status" || h == "statut") sc = i } if (wc && sc) hdr = 1; print; next }
+      c = $wc; gsub(/[ \t]/, "", c); if (c == w) $sc = " " st " "
+    }
+    { print }' "$WAVES" > "$WAVES.tmp" && mv -f "$WAVES.tmp" "$WAVES"
+}
+planned_waves() { [[ -f "$WAVES" ]] || { echo 0; return; }; grep -cE '\|[[:space:]]*planned[[:space:]]*\|' "$WAVES" || true; }
+
+# Triage de la vague suivante, sans humain, dans son propre worktree, intégré
+# comme n'importe quelle branche. → 0 tâches ajoutées | 1 escalade | 2 rien à trier | 75 budget
+CHAIN_REASON=""
+chain_next_wave() { # chain_next_wave <vague-vérifiée> <vague>
+  local prev="$1" n="$2" br="chain/wave-$2" wt="$WT_ROOT/_chain-$2" base rc text v added bad=""
+  local LOG_TAG="chain-$n" RUN_DIR="$STATE_DIR/logs/chain-$n"; mkdir -p "$RUN_DIR"
+  [[ -e "$wt" ]] && git worktree remove --force "$wt" >/dev/null 2>&1
+  git worktree prune
+  git show-ref --verify --quiet "refs/heads/$br" && git branch -M "$br" "prior/$br" >/dev/null 2>&1
+  sync_runner_files "avant enchaînement de la vague $n"
+  base="$(git rev-parse HEAD)"
+  git worktree add -q -b "$br" "$wt" HEAD >>"$LOG" 2>&1 || { CHAIN_REASON="worktree $wt impossible"; return 1; }
+  mkdir -p "$wt/$STATE_DIR"; cp -R "$SKILL_DIR" "$wt/$STATE_DIR/doc-triage"
+  log "enchaînement : triage non interactif de la vague $n (modèle $CHAIN_MODEL)"
+  run_agent "chain" "$wt" "$CHAIN_MODEL" "$CHAIN_TURNS" "$CHAIN_TIMEOUT" "$ALLOWED_TOOLS" "$(chain_prompt "$prev" "$n")"
+  rc=$?
+  (( rc == 75 )) && return 75
+  text="$(result_text "$LAST_JSON")"; printf '%s\n' "$text" > "$RUN_DIR/chain.md"
+  (( rc != 0 )) && explain_failure "$rc" "$CHAIN_TIMEOUT"
+  commit_leftovers "$wt" "chain-$n" "$RUN_DIR/leftovers.err" || true
+  v="$(verdict_of "$text" CHAIN)"
+  case "$v" in
+    NONE)
+      git worktree remove --force "$wt" >/dev/null 2>&1; git branch -q -D "$br" >/dev/null 2>&1
+      log "enchaînement : plus aucune vague à trier"; return 2 ;;
+    ESCALATE)
+      CHAIN_REASON="le triage de la vague $n demande un humain : $(verdict_rest "$text" CHAIN) (branche $br, rapport $RUN_DIR/chain.md)"
+      return 1 ;;
+    QUEUED) ;;
+    *) CHAIN_REASON="triage de la vague $n sans ligne CHAIN: lisible (rc=$rc, voir $RUN_DIR/chain.md)"; return 1 ;;
+  esac
+  # La queue émise sans humain passe les mêmes contrôles que celle de la porte 1.
+  added="$(git -C "$wt" diff --name-only --diff-filter=A "$base"..HEAD -- "$QUEUE_DIR" | grep -c '\.md$' || true)"
+  (( added > 0 )) || bad="$bad aucune tâche ajoutée dans $QUEUE_DIR ;"
+  bad="$bad$( cd "$wt" && STATE_DIR="$STATE_DIR/none" TASK_LIST_FILE="" graph validate | awk -F'\t' '$1 == "ERR" { printf " %s ;", $2 }' )"
+  bad="$bad$( cd "$wt" && n_open="$(dec_count open)"; (( n_open > 0 )) && printf ' %s décision(s) laissée(s) open (doivent être deferred) ;' "$n_open" )"
+  bad="$bad$( cd "$wt" && git diff --name-only --diff-filter=A "$base"..HEAD -- "$QUEUE_DIR" | while read -r f; do
+      [[ "$f" == *.md ]] || continue
+      r="$(fm "$f" risk)"; [[ "$r" == owner ]] && continue
+      [[ -n "$(fm "$f" gate)" ]] || printf ' %s sans gate ;' "$f"
+      [[ "$(fm "$f" wave)" == "$n" ]] || printf ' %s hors vague %s ;' "$f" "$n"
+    done )"
+  if [[ -n "${bad// /}" ]]; then
+    CHAIN_REASON="queue de la vague $n refusée :$bad (branche $br)"; return 1
+  fi
+  merge_branch "$br" "chore(agent): vague $n triée (enchaînement automatique)" "" "$base" "$RUN_DIR/chain-$n-merge.log"; rc=$?
+  if (( rc != 0 )); then CHAIN_REASON="intégration du triage de la vague $n impossible (code $rc)"; return 1; fi
+  git worktree remove --force "$wt" >/dev/null 2>&1; git branch -q -d "$br" >/dev/null 2>&1
+  set_wave_status "$n" queued; sync_runner_files "vague $n en file"
+  publish_issues "$base"
+  load_tasks
+  log "enchaînement : vague $n en file ($added tâche(s))"
+  return 0
+}
+
+# Modes issues : la vague enchaînée a été validée en fichiers ; elle est publiée
+# comme le triage l'aurait fait (front-matter en tête du corps, label agent-<risk>).
+publish_issues() { # publish_issues <base>
+  [[ "$QUEUE_MODE" == local ]] && return 0
+  local f id risk title
+  git diff --name-only --diff-filter=A "$1"..HEAD -- "$QUEUE_DIR" | while read -r f; do
+    [[ "$f" == *.md ]] || continue
+    id="$(fm "$f" id)"; risk="$(fm "$f" risk)"; title="$(fm "$f" title)"
+    [[ -n "$(issue_num "$id")" ]] && continue
+    case "$QUEUE_MODE" in
+      github) gh issue create --title "[$id] $title" --label "agent-$risk" --body-file "$f" >>"$LOG" 2>&1 ;;
+      gitlab) glab issue create --title "[$id] $title" --label "agent-$risk" --description "$(cat "$f")" >>"$LOG" 2>&1 ;;
+    esac || log "⚠ issue non créée pour $id ($f) — la tâche ne sera pas vue en mode $QUEUE_MODE"
+  done
+}
+
+# Fin de vague : gate d'intégration, puis enchaînement.
+# → 0 continuer | 1 escalade (arrêt) | 2 plus rien : porte finale | 75 budget
+wave_end() { # wave_end <vague>
+  local w="$1" rc
+  LOG_TAG=""
+  log "▣ vague $w : tout est intégré — gate d'intégration (build + test + smoke)"
+  if ! integration_gate "wave-$w"; then
+    escalate "vague $w" "gate d'intégration rouge — $(cat "$STATE_DIR/integration.last")"; return 1
+  fi
+  touch "$STATE_DIR/waves/$w.verified"
+  set_wave_status "$w" verified
+  sync_runner_files "vague $w vérifiée"
+  log "✔ vague $w vérifiée"
+  [[ -n "$(graph wave)" ]] && return 0      # une vague suivante est déjà en file
+  wave_next "$w"
+}
+# Après une vague vérifiée (à l'instant, ou lors d'un run précédent) : la pause
+# unique de slice-review si demandée, sinon l'enchaînement. Mêmes codes que wave_end.
+wave_next() { # wave_next <vague-vérifiée>
+  local w="$1" rc
+  case "$SLICE_REVIEW_EFF" in after-slice|always)
+    if ! ls "$STATE_DIR"/waves/*.slice-reviewed >/dev/null 2>&1; then
+      touch "$STATE_DIR/waves/$w.slice-reviewed"   # relancer le run vaut accord
+      escalate "vague $w" "slice_review=$SLICE_REVIEW_EFF : relis la tranche verticale (agent status, git log), puis agent run pour enchaîner"; return 1
+    fi ;;
+  esac
+  if ! is_on "$AUTO_CHAIN_EFF" || (( $(planned_waves) == 0 )); then return 2; fi
+  if ! integration_declared; then
+    log "⚠ enchaînement suspendu : sans gate d'intégration, la vague $w n'est pas vérifiée de bout en bout"; return 2
+  fi
+  chain_next_wave "$w" $(( w + 1 )); rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    2) return 2 ;;
+    75) return 75 ;;
+    *) escalate "vague $(( w + 1 ))" "$CHAIN_REASON"; return 1 ;;
+  esac
+}
+# Porte 2 : le PR final, ouvert automatiquement.
+final_gate() {
+  local body="$STATE_DIR/logs/final-pr.md" url n
+  LOG_TAG=""
+  sync_runner_files "fin de run — porte finale"
+  final_pr_body "$(cat "$STATE_DIR/integration.last" 2>/dev/null || echo 'non exécuté')" > "$body"
+  if (( PR_ON )) && [[ "$PR_MODE_EFF" != off ]]; then
+    push_branch "$INTEGRATION_BRANCH" >>"$LOG" 2>&1 || log "⚠ push de $INTEGRATION_BRANCH refusé"
+    n="$(state_table | awk -F'\t' '$3 == "done"' | wc -l | tr -d ' ')"
+    url="$(pr_open "$(trunk_branch)" "$INTEGRATION_BRANCH" "[agent] $INTEGRATION_BRANCH — $n tâche(s) à revoir (porte 2)" "$body")"
+    if [[ -n "$url" ]]; then
+      echo "$url" > "$STATE_DIR/pr/_final"
+      log "◉ PORTE 2 — revue finale : $url"
+      if is_on "$AUTO_MERGE_EFF"; then
+        pr_automerge "$url" && log "auto-merge armé : fusion dès que revue requise + checks sont verts" \
+                            || log "⚠ auto-merge non armé (protection de branche / plateforme)"
+      fi
+      return 0
+    fi
+    log "⚠ PR final non ouvert — agent finish pour réessayer"
+  fi
+  log "◉ PORTE 2 — revue finale : corps prêt dans $body ; agent finish pour ouvrir le PR"
+}
+
+# ---------------------------------------------------------------- main loop ----
+on_interrupt() {
+  trap - INT TERM
+  LOG_TAG=""; log "interrupted"
+  local f pid
+  for f in "$STATE_DIR"/workers/*; do
+    [[ -e "$f" ]] || continue
+    pid="$(cat "$f")"; kill_tree "$pid"
+    result "${f##*/}" requeue "run interrompu"
+  done
+  rm -f "$STATE_DIR/runner.pid"
+  exit 130
+}
+kill_tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done; kill -TERM "$1" 2>/dev/null; }
+trap on_interrupt INT TERM
+trap 'rm -f "$STATE_DIR/runner.pid"' EXIT
+
+PR_MODE_EFF="$(setting PR_MODE pr_mode stacked)"
+AUTO_MERGE_EFF="$(setting AUTO_MERGE auto_merge off)"
+AUTO_CHAIN_EFF="$(setting AUTO_CHAIN auto_chain on)"
+SLICE_REVIEW_EFF="$(setting SLICE_REVIEW slice_review on-failure)"
+SKEPTICS_DEFAULT="$(setting SKEPTICS_DEFAULT skeptics_default 1)"
+SKEPTICS_REVIEW="$(setting SKEPTICS_REVIEW skeptics_review 2)"
+SKEPTICS_SENSITIVE="$(setting SKEPTICS_SENSITIVE skeptics_sensitive 3)"
+
+log "=== queue start | mode=$QUEUE_MODE | model=$MODEL | parallel=$PARALLEL | profile=${CLAUDE_CONFIG_DIR:-default} | account=$(claude_account) ==="
+[[ -n "$PROFILE_NOTE" ]] && log "$PROFILE_NOTE"
+log "intégration : $INTEGRATION_BRANCH → tronc $(trunk_branch) | worktrees : $WT_ROOT | pr=$PR_MODE_EFF auto-merge=$AUTO_MERGE_EFF auto-chain=$AUTO_CHAIN_EFF"
+
+load_tasks
+# Préflight : outils, auth, gates, dépendances, décisions — et la porte 1.
+if ! preflight >"$RUN_DIR/preflight.txt" 2>&1; then
+  cat "$RUN_DIR/preflight.txt"
+  log "preflight en échec — rien n'est lancé (détail : agent preflight)"; exit 1
+fi
+grep -E '⚠' "$RUN_DIR/preflight.txt" | sed 's/^ *//' | while IFS= read -r l; do log "preflight $l"; done
+prepare_repo
+# Relancer le run vaut réponse à l'escalade : elle se réécrira si la cause demeure.
+rm -f "$STATE_DIR/escalation"
+inbox_drop slice-review && log "escalade slice-review précédente levée par la relance"
+sync_runner_files "synchronise .agent/ au démarrage du run"
+
+# owner → porte finale, une fois. review → exécutable désormais : les anciennes
+# mises de côté reviennent dans la boucle (sous sceptiques renforcés).
+while IFS="$US" read -r t id risk _ _ f; do
+  [[ "$t" == T ]] || continue
+  st="$(status_of "$id")"
+  case "$risk" in
+    owner)
+      [[ "$st" == pending ]] || continue
+      set_status "$id" needs-human
+      printf '## %s — %s\n- **Risk:** owner — porte finale : à faire par toi après le merge, jamais par la boucle\n- **Task:** `%s`\n\n' \
+        "$id" "$(fm "$f" title)" "$f" >> "$INBOX" ;;
+    review)
+      if [[ "$st" == needs-human ]]; then
+        set_status "$id" pending; inbox_drop "$id"
+        log "↻ $id (review) : plus mise de côté — exécutée sous sceptiques renforcés, jugée à la porte finale"
+      fi ;;
+  esac
+done < <(task_table | as_us)
+sync_runner_files "tâches owner reportées à la porte finale"
 
 # Un état non reconnu (écrit à la main, typo…) rend la tâche invisible pour
-# next_task tout en comptant comme « prête » dans `agent status` : le signaler.
+# l'ordonnanceur tout en comptant comme « prête » dans `agent status` : le signaler.
 for sf in "$STATE_DIR"/state/*; do
   [[ -e "$sf" ]] || continue
-  case "$(cat "$sf")" in
-    pending|running|done|blocked|needs-human) ;;
-    *) log "⚠ état inconnu '$(cat "$sf")' pour $(basename "$sf") — tâche ignorée ; corrige $sf" ;;
-  esac
+  is_known_state "$(cat "$sf")" || log "⚠ état inconnu '$(cat "$sf")' pour $(basename "$sf") — tâche ignorée ; corrige $sf"
 done
 
-consec_fails=0
+recover
+start_prs
+
+STOP_REASON=""; NO_INTEGRATE=0; FINISHED=0
 while :; do
-  (( consec_fails >= CONSEC_FAIL_LIMIT )) && { log "STOP: $consec_fails consecutive failures — likely systemic; fix and rerun"; break; }
-  budget_left || { log "budget cap \$$BUDGET_TOTAL reached"; break; }
-  task="$(next_task)" || { log "no eligible tasks left"; break; }
-
-  id="$(fm "$task" id)"; title="$(fm "$task" title)"; gate="$(fm "$task" gate)"
-  set_status "$id" running
-  base="$(git rev-parse HEAD)"
-  log "▶ $id — $title"
-
-  attempt=0
-  rl_streak=0
-  while (( attempt < MAX_ATTEMPTS )); do
-    (( attempt++ ))
-
-    prompt="You are running autonomously. No human will answer questions — never
-ask for confirmation, never end by offering to do more. Decide and act.
-
-Your task is defined in: $task
-Read it. Do ONLY that task, completely. Verify with its gate: $gate
-Commit your work with a descriptive message.
-
-Append to .agent/PROGRESS.md: what you did, files touched, decisions, and anything the
-next agent needs. Write for someone with zero memory of this session.
-
-If you cannot proceed without a human decision, or the task requires anything on
-its NEVER list, write the blocker to .agent/PROGRESS.md and stop immediately. Do not
-improvise around a blocker."
-
-    run_to "$RUN_TIMEOUT" claude -p "$prompt" \
-      --model "$MODEL" --output-format stream-json --verbose \
-      --allowedTools "$ALLOWED_TOOLS" --disallowedTools "$DISALLOWED_TOOLS" \
-      --max-turns "$MAX_TURNS" --max-budget-usd "$BUDGET_PER_RUN" \
-      >"$OUT_JSON" 2>"$OUT_ERR"
-    rc=$?
-    combined="$(cat "$OUT_JSON" "$OUT_ERR" 2>/dev/null)"
-
-    if (( rc != 0 )) && is_rate_limited "$combined"; then
-      log "usage limit hit"
-      if w=$(seconds_until_reset "$combined"); then
-        rl_streak=0
-      else
-        (( rl_streak++ ))
-        w=$(( DEFAULT_BACKOFF * (1 << (rl_streak > 1 ? rl_streak - 1 : 0)) ))
-        (( w > MAX_BACKOFF )) && w=$MAX_BACKOFF
-        log "reset time unparseable → backoff ${w}s (tentative $rl_streak — s'allonge tant que la limite persiste)"
-      fi
-      sleep_until "$w"
-      (( attempt-- ))          # a rate limit is not a failed attempt
-      continue
-    fi
-    rl_streak=0
-
-    (( rc == 0 )) && record_cost
-
-    if (( rc == 124 )); then
-      log "timeout after $RUN_TIMEOUT (attempt $attempt)"; continue
-    fi
-    if (( rc != 0 )); then
-      log "agent exited $rc (attempt $attempt)"; continue
-    fi
-
-    log "gate: $gate"
-    if run_to 15m bash -c "$gate" >>"$LOG" 2>&1; then
-      set_status "$id" done
-      report_done "$id" "Committed on $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)."
-      log "✔ $id passed gate"
-      break
-    fi
-    log "✘ gate failed (attempt $attempt/$MAX_ATTEMPTS)"
-  done
-
-  if [[ "$(status_of "$id")" == "done" ]]; then
-    consec_fails=0
-  else
-    park "$task" "$id" "failed gate or agent after $MAX_ATTEMPTS attempts" "$base"
-    report_parked "$id" "failed gate or agent after $MAX_ATTEMPTS attempts"
-    (( consec_fails++ ))
+  reap
+  if (( ! NO_INTEGRATE )); then
+    integrate_ready || { NO_INTEGRATE=1; STOP_REASON="${STOP_REASON:-intégration impossible — voir $LOG}"; }
   fi
+  if [[ -z "$STOP_REASON" ]]; then
+    (( consec_fails >= CONSEC_FAIL_LIMIT )) && STOP_REASON="STOP: $consec_fails consecutive failures — likely systemic; fix and rerun"
+    budget_left || STOP_REASON="budget cap \$$BUDGET_TOTAL reached"
+    fw="$(foreign_writes)"
+    if [[ -n "$fw" ]]; then
+      NO_INTEGRATE=1
+      STOP_REASON="checkout d'intégration modifié hors orchestrateur : $fw"
+      escalate "isolation" "${STOP_REASON}— un agent est sorti de son worktree, ou quelqu'un travaille dans le checkout du run"
+    fi
+  fi
+  nw="$(running_workers)"
+  if [[ -n "$STOP_REASON" ]]; then
+    (( nw == 0 )) && { log "$STOP_REASON"; break; }
+    sleep "$TICK"; continue
+  fi
+
+  IFS="$TAB" read -r cw wtot wdone wact wready wblk wunk <<<"$(graph wave)"
+  if [[ -z "${cw:-}" ]]; then
+    (( nw > 0 )) && { sleep "$TICK"; continue; }
+    # Toutes les vagues en file sont vérifiées (parfois par un run précédent,
+    # arrêté avant d'enchaîner) : enchaîner la suivante s'il en reste une prévue.
+    lw="$(ls "$STATE_DIR"/waves/*.verified 2>/dev/null | sed 's|.*/||; s|\.verified$||' | sort -n | tail -n1)"
+    if [[ -n "$lw" ]]; then
+      LOG_TAG=""; wave_next "$lw"; rc=$?
+      case "$rc" in
+        0) continue ;;
+        75) STOP_REASON="budget cap \$$BUDGET_TOTAL reached"; continue ;;
+        1) STOP_REASON="escalade slice-review — voir $INBOX"; continue ;;
+      esac
+    fi
+    log "no eligible tasks left"
+    final_gate; FINISHED=1; break
+  fi
+  if (( wdone == wtot )); then
+    wave_end "$cw"; rc=$?
+    case "$rc" in
+      0) continue ;;
+      2) final_gate; FINISHED=1; break ;;
+      75) STOP_REASON="budget cap \$$BUDGET_TOTAL reached"; continue ;;
+      *) STOP_REASON="escalade slice-review — voir $INBOX"; continue ;;
+    esac
+  fi
+  if (( wact == 0 && wready == 0 && nw == 0 )); then
+    stuck="$(graph blocked | awk -F'\t' '{ printf "%s (derrière %s) ", $1, $2 }')"
+    unk=""; (( wunk > 0 )) && unk="— $wunk état(s) inconnu(s) dans $STATE_DIR/state "
+    escalate "vague $cw" "la vague ne peut pas se terminer : $wblk tâche(s) parquée(s) ou bloquée(s) ${stuck:+— $stuck}${unk}— la tranche n'est pas vérifiable"
+    STOP_REASON="escalade slice-review — voir $INBOX"; continue
+  fi
+  if (( nw < PARALLEL )) && (( $(rl_left) <= 0 )); then
+    while IFS="$TAB" read -r id f; do
+      [[ -z "$id" ]] && continue
+      (( nw < PARALLEL )) || break
+      budget_left || break
+      launch "$id" "$f"
+      nw=$(( nw + 1 ))
+    done < <(ready_tasks)
+  fi
+  sleep "$TICK"
 done
 
+LOG_TAG=""
 log "=== finished | spend \$$(cat "$COST_FILE") ==="
+n_state() { grep "$@" "$STATE_DIR"/state/* 2>/dev/null | wc -l | tr -d ' '; }
 printf 'done: %s | blocked: %s | needs-human: %s | autres: %s\n' \
-  "$(grep -lx done "$STATE_DIR"/state/* 2>/dev/null | wc -l)" \
-  "$(grep -lx blocked "$STATE_DIR"/state/* 2>/dev/null | wc -l)" \
-  "$(grep -lx needs-human "$STATE_DIR"/state/* 2>/dev/null | wc -l)" \
-  "$(grep -LxE 'pending|running|done|blocked|needs-human' "$STATE_DIR"/state/* 2>/dev/null | wc -l)" | tee -a "$LOG"
+  "$(n_state -lx done)" "$(n_state -lx blocked)" "$(n_state -lx needs-human)" \
+  "$(n_state -LxE 'pending|running|ready|done|blocked|needs-human')" | tee -a "$LOG"
+(( FINISHED )) && exit 0 || exit 3
