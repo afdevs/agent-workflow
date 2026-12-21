@@ -1,25 +1,55 @@
 # Task Output Format
 
-One contract, two transports. The runner (`autorun-queue.sh` / `ralph.sh`)
-parses the frontmatter; the agent reads the body; the human reads
-.agent/PLAN-SUMMARY.md.
+One contract, three transports. The runner (`autorun-queue.sh`) parses the
+frontmatter and the `.agent/` policy files; the agent reads the body; the human
+reads `.agent/PLAN-SUMMARY.md` and `.agent/DECISIONS.md` at gate 1, and the final
+PR at gate 2.
 
-## Frontmatter contract (both modes)
+## Frontmatter contract (all modes)
 
 ```
 ---
-id: p1-03                 # stable, short, unique; phase-prefix convention
+id: p1-03                 # stable, short, unique across the whole queue
 title: One line, verb-first
 risk: auto|review|owner
+wave: 1                   # the slice it belongs to (default 1)
 deps: p1-00, p1-01        # ids; empty if none
 gate: npm test && ./scripts/check-ratchet.sh
+decisions: D-01, D-04     # ledger rows this task depends on (optional)
+verify: POST /api/offers without billing address → 201, listed by GET /api/offers   # (optional)
+sensitive: money, security   # (optional) money|security|data|privacy|legal|…
+skeptics: 3               # (optional) explicit count, 1–5
 ---
 ```
 
 Rules:
+
 - `gate` is ONE shell line, exit 0 = proven. Compose with `&&`. It must
-  already exist in the repo (verified during triage, never invented).
-- `deps` are ids, not titles. A task with an unmet dep is skipped, not failed.
+  already exist in the repo — verified during triage, never invented — or be
+  created by an earlier task in the queue. Every runnable task (`auto`,
+  `review`) has one; the preflight refuses the queue otherwise.
+- `deps` are ids, not titles. The runner builds a graph: it refuses cycles,
+  unknown ids, deps on a later wave, and any runnable task that depends on an
+  `owner` task (owner work happens after gate 2; nothing may wait for it).
+  Tasks whose deps are done run in parallel, each in its own git worktree,
+  longest dependency chain first.
+- `wave` groups tasks into slices. A wave starts when the previous one has
+  passed its integration gate; deps may only point at the same or an earlier
+  wave.
+- `decisions` lists the ledger rows whose answer the task needs. The runner
+  injects each row's current status into the task's prompt at launch:
+  answered → binding; open/deferred → implement parametrically, mark
+  `INDICATIVE(<id>)`, keep going.
+- `verify` is one line: an action and its observable outcome. For any task
+  that changes behavior a user or caller can observe. After the gate and the
+  skeptics, a fresh agent runs the `verify` skill to demonstrate it end to
+  end; FAIL sends the work back for a fix round. It is not a gate and does not
+  replace one.
+- `sensitive` names the dimensions where a mistake is expensive. Each tag is a
+  skeptic lens; the task gets `skeptics_sensitive` skeptics (GATES.md, default
+  3) unless `skeptics:` says otherwise. Use it for every task that computes
+  money, touches authn/authz or tenancy, migrates or deletes data, handles
+  personal data, or produces legally meaningful text.
 - `risk` follows references/readiness-rubric.md §"Risk class decision table".
 
 ## Body template
@@ -31,8 +61,14 @@ sentence — agents make better micro-decisions when they know the intent.
 
 ## Context
 Repo facts the agent needs and could not cheaply discover: real paths, the
-pattern to imitate (point at an exemplar file), decisions from the grilling
-that bind this task. If CONTEXT.md defines relevant terms, name them.
+pattern to imitate (point at an exemplar file), auto-resolved facts and
+answered decisions that bind this task. If CONTEXT.md defines relevant terms,
+name them.
+
+## Decisions
+For each id in `decisions:`, one line: what it governs in THIS task and where
+the parameter should live (`src/billing/config.ts: VAT_ROUNDING`). The runner
+supplies the current answer or the default; the body says where it plugs in.
 
 ## Rules
 The task-specific discipline. E.g. TDD: one failing test → minimal code to
@@ -54,28 +90,99 @@ soften. Standard floor for every task:
 - rm / git rm — deletion is owner-only
 - anything touching prod, live DB, deploys, secrets, .env*
 - editing generated files (name them)
-Plus task-specific NEVERs from the grilling.
+- editing .agent/DECISIONS.md, .agent/GATES.md or the task's own queue file
+Plus task-specific NEVERs from the triage.
 
 If any step seems to require a NEVER item, the task is mis-specified:
 write the blocker to .agent/PROGRESS.md and stop. Do not improvise around it.
 ```
 
-## Mode selection — ask, never infer
+A missing business rule is NOT a reason to stop: see "Indicative output".
 
-ALWAYS ask the user which mode before emitting. Offer a recommendation
-("team + GitLab remote → gitlab mode?") but the choice is theirs. Verify the
-relevant CLI is authenticated before emitting into it; a half-emitted queue in
-a broken mode is worse than no queue.
+## Indicative output — unanswered decisions
+
+A task whose decision is open or deferred still runs to completion:
+
+- the rule lives in **one named parameter** (config value, constant,
+  strategy) defaulting to the ledger's recommended default — so the owner's
+  answer is a one-line change, not a rewrite;
+- every site that depends on it carries `INDICATIVE(<id>): <assumption>` in a
+  comment, and the tests pinning the default say `(indicative, <id>)`;
+- nothing presents the default as decided (docs, UI copy, commit message).
+
+A rule the agent discovers that no row covers: same treatment with
+`INDICATIVE(NEW)`, plus one line in its PROGRESS entry —
+
+```
+DECISION-NEEDED: <question> | <options> | <recommended default>
+```
+
+— which the orchestrator turns into a `deferred` ledger row (`D-<task>-<n>`)
+when it integrates the task. The final PR lists every deferred row and every
+`INDICATIVE(` marker (`git grep -n 'INDICATIVE('`). Skeptics treat a rule that
+is neither answered nor marked as a Blocking finding.
+
+## `.agent/DECISIONS.md` — the ledger
+
+Template: `assets/DECISIONS.md`. Free text first (how to answer), the ledger
+table **last**. Columns, in this order:
+
+| column | content |
+|---|---|
+| `id` | `D-01`…; chain mode uses `D-w<N>-<k>`; the runner `D-<task>-<k>` |
+| `question` | answerable in one line, no `|` inside (use `/`) |
+| `options` | exhaustive, ` / `-separated |
+| `default` | the recommended default — applied if the row is not answered |
+| `impact` | the tasks and behavior it changes |
+| `status` | `open` → `answered` or `deferred` (`agent approve` defers what is still open) |
+| `answer` | the owner's answer; empty + `answered` = default accepted |
+
+## `.agent/GATES.md` — the gate policy
+
+Template: `assets/GATES.md`. YAML-ish frontmatter (one `key: value` per line,
+comments on their own lines) followed by prose. Keys the runner reads:
+
+| key | meaning |
+|---|---|
+| `decision_gate` | `pending` until `agent approve` stamps `approved <date> by <name>` |
+| `integration_build` / `integration_test` / `integration_smoke` | the cross-wave integration gate, run on the integrated head at the end of every wave and by `agent finish`. Smoke exercises the vertical slice end to end |
+| `worktree_setup` | dependency install for a fresh worktree; empty = lockfile autodetect; `none` = nothing |
+| `pr_mode` | `off` / `final` / `stacked` (one PR per task on the integration branch + the final PR) |
+| `auto_merge` | `on` = `gh pr merge --auto` on the final PR (still waits for required review and checks) |
+| `auto_chain` | `on` = triage the next planned wave unattended once a wave verifies |
+| `slice_review` | `on-failure` (escalate only when a wave cannot verify) / `after-slice` (also pause once, after the vertical slice verifies) |
+| `skeptics_default` / `skeptics_review` / `skeptics_sensitive` | skeptic counts |
+| `trunk` | final PR base; empty = `origin/HEAD`, else main/master |
+
+Each key can be overridden for one run by the matching env var
+(`PR_MODE`, `AUTO_MERGE`, `AUTO_CHAIN`, `SLICE_REVIEW`, `SKEPTICS_*`).
+
+## `.agent/WAVES.md` — the wave plan
+
+Template: `assets/WAVES.md`. One table, `| wave | slice | source | status |`,
+status `planned` → `queued` → `verified` (or `escalated`). Wave 1 is the
+vertical slice; each later row names the document section it will consume.
+Keep any legend out of table syntax: the runner counts `planned` rows.
+
+## Mode selection — part of the batch
+
+The transport is asked in the Phase 2 batch, with a recommendation ("team +
+GitLab remote → gitlab mode?"); the choice is the owner's. Verify the CLI is
+authenticated before emitting into it; a half-emitted queue in a broken mode is
+worse than no queue.
 
 The frontmatter contract is IDENTICAL in all three modes — only the transport
 changes. In issue modes the full frontmatter block stays at the TOP of the
-issue body; the runner parses it from there.
+issue body; the runner parses it from there. `.agent/GATES.md`,
+`.agent/DECISIONS.md`, `.agent/WAVES.md` and `.agent/PLAN-SUMMARY.md` are files in
+every mode.
 
 ## local
 
-Files: `.agent/queue/NNN-slug.md`, NNN in dependency-respecting order (gaps of 10 so
-insertions don't renumber). State lives in `.agent/run/state/<id>`. Prefer when:
-solo, no remote, experimentation, or the team tracker must stay clean.
+Files: `.agent/queue/NNN-slug.md` (or `.agent/queue/wave-N/NNN-slug.md`), NNN in
+dependency-respecting order (gaps of 10 so insertions don't renumber). State
+lives in `.agent/run/state/<id>`. Prefer when: solo, no remote,
+experimentation, or the team tracker must stay clean.
 
 ## github
 
@@ -92,9 +199,10 @@ gh issue create \
   exist; create missing ones once (`gh label create agent-auto --color 0E8A16`).
 - deps reference ids; additionally write "Blocked by #<number>" in the body so
   humans see the chain in the UI.
-- Runner behavior: list open `agent-auto` issues, same dep/state logic,
-  progress as issue comments, close on gate pass, `agent-parked` label + log
-  tail comment on failure.
+- Runner behavior: runs open `agent-auto` and `agent-review` issues with the
+  same graph/state logic; on integration it comments (with the stacked PR
+  link) and closes the issue; on parking it adds `agent-parked` + a log-tail
+  comment. Waves added by chain mode are published as issues by the runner.
 
 ## gitlab
 
@@ -111,43 +219,56 @@ glab issue create \
   (`glab label create --name agent-auto --color "#0E8A16"`).
 - deps reference ids; additionally write "Blocked by #<iid>" in the
   description for human visibility. GitLab issue references use the iid.
-- Runner behavior mirrors github mode: `glab issue list --label agent-auto`,
-  progress via `glab issue note`, `glab issue close` on gate pass,
-  `agent-parked` label + log tail note on failure.
+- Runner behavior mirrors github mode (`glab issue note`, `glab issue close`).
 
 Prefer an issue mode when: >1 developer, a remote exists, or the user wants
 review threads and assignment. GitHub vs GitLab follows where the repo lives —
 check `git remote -v` before recommending.
 
-## .agent/PLAN-SUMMARY.md (always, both modes)
+## .agent/PLAN-SUMMARY.md (always, all modes)
 
 ```markdown
 # Plan summary — <doc> / <scope> — <date>
 
-## Queue
-| id | title | risk | gate | deps |
+## Approach
+The architecture the tasks implement, in a few lines: components touched, the
+pattern followed (with exemplar paths), what is deliberately out of scope.
+This is what gate 1 approves.
+
+## Waves
+| wave | slice | status |  — wave 1 = the vertical slice and its smoke path.
+
+## Queue (wave 1)
+| id | title | risk | gate | deps | decisions | verify | sensitive |
 
 ## Execution order
-Linearized dep order; parallel-safe groups marked.
+The dependency graph: what runs in parallel, the critical path.
+
+## Auto-resolved
+Every gap resolved from evidence, one line each, with the evidence
+(path:line, command, doc §). The owner audits these instead of answering them.
+
+## Decisions
+Pointer to .agent/DECISIONS.md, plus: structural rows applied to this
+emission, and for each open/deferred row the tasks that will run it
+indicatively.
 
 ## Splits
 What was one doc item → N tasks, and the boundary logic.
 
 ## Owner items
-Everything classified owner, with the reason. These are YOURS; the loop will
-not touch them.
+Everything classified owner, with the reason. These are YOURS, after gate 2;
+the loop never touches them.
 
 ## Gate debt
-Tasks capped at review because no honest gate exists; what gate would need
-to be built to promote them.
+Tasks capped at review because no full gate exists; what gate would need to
+be built to promote them.
 
 ## Doc drift
 Every claim in the source document contradicted by the repo.
-
-## Grilling decisions
-The binding decisions made in the session, one line each. (Also reflected in
-CONTEXT.md where they define vocabulary.)
 ```
+
+Chain mode appends a `## Wave <N>` section with the same sub-structure.
 
 ## Recon tasks
 
@@ -158,10 +279,13 @@ deliverable is a plan file, not code:
 id: p1-02-recon
 title: Map the type-error fallout and propose batches
 risk: auto
+wave: 1
 gate: test -s docs/plans/p1-02-batches.md
 ```
 
 Body instructs the agent to produce the batch plan (groups, counts, file
-lists, proposed order) and NOT to fix anything. The next triage pass consumes
-that file and emits the real batch tasks — with the human approving the plan
-in between.
+lists, proposed order) and NOT to fix anything. Plan the real batches as the
+next wave in WAVES.md with `source: docs/plans/p1-02-batches.md`: chain mode
+consumes the plan file and emits the batch tasks once the recon's wave
+verifies. Its skeptics check the plan like any other deliverable; the owner
+sees the result at gate 2.

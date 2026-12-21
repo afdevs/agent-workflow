@@ -1,32 +1,30 @@
 #!/usr/bin/env bash
-# agent — front-end unique du workflow. 4 commandes, rien d'autre à retenir.
+# agent — front-end unique du workflow. Deux portes humaines, le reste tourne seul.
 #
-#   agent run          lance la boucle (Ctrl-C pour arrêter)
+#   agent approve      porte 1 : approuver le lot de décisions + le plan
+#   agent run          lancer la boucle (préflight vérifié d'abord)
 #   agent status       où j'en suis, et quoi faire maintenant
-#   agent logs         voir l'agent travailler en direct
-#   agent retry <id>   relancer une tâche en échec (après l'avoir corrigée)
-#   agent finish       vérifier + merger quand tout est fini
+#   agent finish       porte 2 : gate d'intégration + PR final
+#
+#   agent preflight    tout vérifier sans rien lancer
+#   agent decisions    le registre des décisions
+#   agent logs [id]    voir un agent travailler en direct
+#   agent retry <id>   relancer une tâche parquée (après l'avoir corrigée)
+#   agent review <id>  (secours) faire une tâche soi-même, sous supervision
+#   agent done <id>    (secours) déclarer faite une tâche faite à la main
 
 set -uo pipefail
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-STATE="${STATE_DIR:-.agent/run}"
-QDIR="${QUEUE_DIR:-.agent/queue}"
-INBOX="${INBOX:-.agent/HUMAN-INBOX.md}"
-PROGRESS="${PROGRESS:-.agent/PROGRESS.md}"
+_self="${BASH_SOURCE[0]}"
+while [[ -L "$_self" ]]; do _l="$(readlink "$_self")"; [[ "$_l" == /* ]] && _self="$_l" || _self="$(dirname "$_self")/$_l"; done
+HERE="$(cd "$(dirname "$_self")" && pwd)"
+# Tout est relatif à la racine du worktree, d'où que l'on lance.
+_root="$(git rev-parse --show-toplevel 2>/dev/null)" && cd "$_root"
+# shellcheck source=lib/common.sh
+source "$HERE/lib/common.sh"
 
-c_ok=$'\033[32m'; c_warn=$'\033[33m'; c_err=$'\033[31m'; c_dim=$'\033[2m'; c_b=$'\033[1m'; c_0=$'\033[0m'
-
-fm() { sed -n '2,/^---$/p' "$1" 2>/dev/null | grep -m1 "^$2:" | sed "s/^$2: *//; s/ *\$//"; }
-task_file() { local f; for f in $(queue_files); do [[ "$(fm "$f" id)" == "$1" ]] && { echo "$f"; return; }; done; }
-status_of() { [[ -f "$STATE/state/$1" ]] && cat "$STATE/state/$1" || echo pending; }
-
-queue_files() { # tous les .md de tâches, à plat ou en sous-dossiers de vagues
-  local f
-  for f in "$QDIR"/[0-9]*.md "$QDIR"/*/[0-9]*.md; do [[ -e "$f" ]] && echo "$f"; done
-}
 need_queue() {
   [[ -n "$(queue_files)" ]] && return 0
-  echo "${c_err}Aucune queue trouvée dans $QDIR/${c_0}"
+  echo "${c_err}Aucune queue trouvée dans $QUEUE_DIR/${c_0}"
   echo "→ Lance d'abord le triage :  ${c_b}claude${c_0}  puis demande le tri de ton document avec doc-triage"
   exit 1
 }
@@ -48,56 +46,135 @@ cmd_run() {
       echo "${c_dim}(pas de TTY : lancement détaché supposé — suivi via agent status / tail -f run.log)${c_0}"
     fi
   fi
-  echo "${c_dim}Ctrl-C pour arrêter. Suivre ailleurs :  agent status  /  agent logs${c_0}"
+  echo "${c_dim}Ctrl-C pour arrêter (les tâches en cours reprendront au prochain run). Suivre ailleurs :  agent status  /  agent logs${c_0}"
   exec "$HERE/autorun-queue.sh"
 }
 
+cmd_preflight() { need_queue; preflight; exit $?; }
+
+# ------------------------------------------------------------ porte 1 ---
+decisions_defer_open() { # open → deferred, en place
+  awk -F'|' 'BEGIN { OFS = "|" }
+    !/^[ \t]*\|/ { hdr = 0; sc = 0; print; next }
+    !hdr { for (i = 2; i < NF; i++) { h = tolower($i); gsub(/[ \t]/, "", h); if (h ~ /^(status|statut)$/) sc = i; if (h == "id") isid = 1 } hdr = 1; print; next }
+    sc { c = $sc; gsub(/[ \t]/, "", c); if (tolower(c) == "open") $sc = " deferred " }
+    { print }' "$DECISIONS" > "$DECISIONS.tmp" && mv -f "$DECISIONS.tmp" "$DECISIONS"
+}
+gates_stamp() { # gates_stamp <valeur> — réécrit decision_gate: dans le front-matter
+  awk -v v="$1" 'NR == 1 && /^---$/ { fm = 1; print; next }
+    fm && /^---$/ { fm = 0; print; next }
+    fm && /^decision_gate:/ && !done { print "decision_gate: " v; done = 1; next }
+    { print }' "$GATES" > "$GATES.tmp" && mv -f "$GATES.tmp" "$GATES"
+}
+cmd_approve() {
+  local yes=0 open answered deferred rep who
+  [[ "${1:-}" == --yes || "${1:-}" == -y ]] && yes=1
+  need_queue
+  [[ -n "$(runner_pid)" ]] && { echo "${c_err}Le run tourne — la porte 1 se franchit avant, pas pendant.${c_0}"; exit 1; }
+  mkdir -p "$AGENT_DIR"
+  if [[ ! -f "$GATES" ]]; then
+    cp "$TEMPLATES_DIR/GATES.md" "$GATES"
+    echo "${c_warn}créé $GATES depuis le modèle${c_0} — renseigne integration_build / integration_test / integration_smoke"
+  fi
+  if [[ ! -f "$DECISIONS" ]]; then
+    cp "$TEMPLATES_DIR/DECISIONS.md" "$DECISIONS"
+    echo "${c_dim}créé $DECISIONS (vide : le triage n'a consigné aucune décision)${c_0}"
+  fi
+  open="$(dec_count open)"; answered="$(dec_count answered)"; deferred="$(dec_count deferred)"
+
+  echo
+  echo "${c_b}PORTE 1 — décisions & plan${c_0}"
+  echo "  Plan     : $PLAN_SUMMARY $( [[ -f "$PLAN_SUMMARY" ]] || echo "${c_warn}(absent)${c_0}")"
+  echo "  Décisions: $answered répondue(s) · $deferred différée(s) · ${c_b}$open ouverte(s)${c_0}"
+  if (( open > 0 )); then
+    dec_table | awk -F'\t' '$2 == "open" { printf "    %s  %s\n         → défaut : %s\n", $1, $5, $3 }'
+  fi
+  echo
+  PF_MODE=approve preflight || { echo; echo "Corrige les ✘ ci-dessus avant d'approuver."; exit 1; }
+  echo
+  if (( open > 0 )); then
+    echo "${c_warn}$open décision(s) sans réponse${c_0} passeront ${c_b}deferred${c_0} : implémentées paramétriquement"
+    echo "avec le défaut recommandé, marquées INDICATIVE(<id>), à trancher au PR final."
+  fi
+  if (( ! yes )); then
+    if [[ -t 0 ]]; then
+      printf "Approuver décisions + plan et ouvrir la boucle ? [o/N] "
+      read -r rep; [[ "$rep" =~ ^[oOyY]$ ]] || { echo "Rien n'a changé."; exit 0; }
+    else
+      echo "Sans TTY : relance avec  agent approve --yes"; exit 1
+    fi
+  fi
+  (( open > 0 )) && decisions_defer_open
+  who="$(git config user.name 2>/dev/null || echo "$USER")"
+  gates_stamp "approved $(date +%F) by $who ($answered answered, $(dec_count deferred) deferred)"
+  echo "${c_ok}✔ Porte 1 franchie.${c_0} $(policy decision_gate)"
+  echo "→ ${c_b}agent run${c_0}   (le runner commite .agent/ au démarrage)"
+}
+
+cmd_decisions() {
+  [[ -f "$DECISIONS" ]] || { echo "Pas de $DECISIONS — le triage n'a consigné aucune décision."; exit 0; }
+  echo "${c_b}DÉCISIONS${c_0} — $DECISIONS   ($(dec_count answered) répondues · $(dec_count deferred) différées · $(dec_count open) ouvertes)"
+  dec_table | awk -F'\t' -v ok="$c_ok" -v w="$c_warn" -v e="$c_err" -v z="$c_0" '{
+    if ($2 == "answered")      printf "  %s%-10s%s %s %s\n             → %s\n", ok, $1, z, "✔", $5, ($4 != "" ? $4 : $3 " (défaut accepté)")
+    else if ($2 == "deferred") printf "  %s%-10s%s %s %s\n             → défaut %s (indicatif)\n", w, $1, z, "…", $5, $3
+    else                        printf "  %s%-10s%s %s %s\n             → défaut proposé : %s\n", e, $1, z, "?", $5, $3
+  }'
+  (( $(dec_count open) > 0 )) && echo "Réponds dans le fichier (status answered + answer, ou deferred), puis : ${c_b}agent approve${c_0}"
+  return 0
+}
+
+# ------------------------------------------------------------- suivi ---
 cmd_logs() {
-  [[ -f "$STATE/last.json" ]] || { echo "Rien à afficher pour l'instant — aucune tâche n'a démarré."; exit 0; }
-  echo "${c_dim}L'agent au travail (Ctrl-C pour sortir, ça n'arrête pas le run) :${c_0}"
+  local id="${1:-}" f="" running
+  if [[ -n "$id" ]]; then
+    f="$(ls -t "$STATE_DIR/logs/$id"/*.json 2>/dev/null | head -n1)"
+    [[ -z "$f" ]] && { echo "Rien à afficher pour $id."; exit 0; }
+  else
+    running="$(state_table | awk -F'\t' '$3 == "running" { print $2 }')"
+    if [[ $(printf '%s' "$running" | grep -c .) -gt 1 ]]; then
+      echo "${c_dim}$(echo "$running" | wc -l | tr -d ' ') agents en parallèle :$(echo "$running" | tr '\n' ' ')— agent logs <id> pour en suivre un.${c_0}"
+      echo "${c_dim}Journal de l'orchestrateur (Ctrl-C pour sortir, ça n'arrête pas le run) :${c_0}"
+      exec tail -f "$STATE_DIR/queue.log"
+    fi
+    [[ -n "$running" ]] && f="$(ls -t "$STATE_DIR/logs/$running"/*.json 2>/dev/null | head -n1)"
+    [[ -z "$f" ]] && f="$STATE_DIR/last.json"
+    [[ -e "$f" ]] || { echo "Rien à afficher pour l'instant — aucune tâche n'a démarré."; exit 0; }
+  fi
+  echo "${c_dim}L'agent au travail — $f (Ctrl-C pour sortir, ça n'arrête pas le run) :${c_0}"
   if command -v jq >/dev/null; then
-    tail -f "$STATE/last.json" | jq -r --unbuffered '
+    tail -f "$f" | jq -r --unbuffered '
       select(.type=="assistant") | .message.content[]? |
       if .type=="tool_use" then "→ \(.name)  \(.input|tostring|.[0:100])"
       elif .type=="text" then "💬 \(.text|.[0:150])" else empty end' 2>/dev/null
   else
     echo "${c_dim}(jq absent : affichage brut — brew install jq pour du lisible)${c_0}"
-    tail -f "$STATE/last.json"
+    tail -f "$f"
   fi
 }
 
 cmd_retry() {
-  local id="${1:-}"
+  local id="${1:-}" f w
   [[ -z "$id" ]] && { echo "usage: agent retry <id>   (ex: agent retry p4-22)"; exit 1; }
-  local f; f="$(task_file "$id")"
-  [[ -z "$f" ]] && { echo "${c_err}Tâche $id introuvable dans $QDIR/${c_0}"; exit 1; }
-  rm -f "$STATE/state/$id"
+  f="$(task_file "$id")"
+  [[ -z "$f" ]] && { echo "${c_err}Tâche $id introuvable dans $QUEUE_DIR/${c_0}"; exit 1; }
+  rm -f "$STATE_DIR/state/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/crashes/$id" "$STATE_DIR/conflicts/$id" \
+        "$STATE_DIR/result/$id" "$STATE_DIR/resume/$id"
+  # Sa vague redevient non vérifiée : elle se re-vérifiera quand la tâche aura atterri.
+  w="$(fm "$f" wave)"; rm -f "$STATE_DIR/waves/${w:-1}.verified"
   inbox_drop "$id" && echo "${c_dim}Entrée d'échec retirée de $INBOX (elle sera réécrite si ça rate encore).${c_0}"
   echo "${c_ok}$id remise en attente.${c_0}"
-  echo "Le travail raté est sur la branche ${c_b}parked/$id${c_0} si tu veux le voir."
-  echo "→ Relance :  ${c_b}agent run${c_0}"
-}
-
-# --- fichiers dérivés : tout changement d'état doit les emmener avec lui ------
-inbox_has() { [[ -f "$INBOX" ]] && grep -q "^## $1 " "$INBOX"; }
-
-inbox_drop() { # inbox_drop <id> — retire le bloc de la tâche. 0 si retiré.
-  inbox_has "$1" || return 1
-  awk -v id="$1" '
-    /^```/           { fence = !fence }          # ne pas confondre un ## du log
-    !fence && /^## / { drop = (index($0, "## " id " ") == 1) }
-    !drop
-  ' "$INBOX" > "$INBOX.tmp" && mv "$INBOX.tmp" "$INBOX"
+  git show-ref --verify --quiet "refs/heads/parked/$id" \
+    && echo "Le travail raté est sur ${c_b}parked/$id${c_0} — la prochaine tentative est invitée à le reprendre."
+  if [[ -n "$(runner_pid)" ]]; then echo "Le run en cours la reprendra tout seul."
+  else echo "→ Relance :  ${c_b}agent run${c_0}"; fi
 }
 
 progress_has() { [[ -f "$PROGRESS" ]] && grep -q "^## $1 — $2 " "$PROGRESS"; }
-
 progress_note() { # progress_note <id> <fiche> <ligne>
   [[ -f "$PROGRESS" ]] || printf '# Progress log\n' > "$PROGRESS"
   printf '\n## %s — %s (%s)\n\n- Fiche : `%s`\n- Barrière : `%s`\n' \
     "$1" "$3" "$(date +%F)" "$2" "$(fm "$2" gate)" >> "$PROGRESS"
 }
-
 deps_unmet() { # deps_unmet <file> → liste les deps non faites
   local deps d out=""
   deps="$(fm "$1" deps)"
@@ -108,33 +185,37 @@ deps_unmet() { # deps_unmet <file> → liste les deps non faites
   echo "$out"
 }
 
+# Secours : la boucle fait les tâches review elle-même (sceptiques renforcés,
+# jugées au PR final). On ne prend la main que sur une tâche que la boucle n'a
+# pas su faire.
 cmd_review() {
-  local id="${1:-}"
+  local id="${1:-}" f risk missing
   [[ -z "$id" ]] && { echo "usage: agent review <id>   (ex: agent review p2-050)"; exit 1; }
-  local f; f="$(task_file "$id")"
+  f="$(task_file "$id")"
   [[ -z "$f" ]] && { echo "${c_err}Tâche $id introuvable.${c_0}"; exit 1; }
-  local risk; risk="$(fm "$f" risk)"
+  [[ -n "$(runner_pid)" ]] && { echo "${c_err}Le run tourne dans ce checkout — arrête-le d'abord (Ctrl-C), sinon il te prendrait pour un agent évadé.${c_0}"; exit 1; }
+  risk="$(fm "$f" risk)"
   [[ "$risk" == "owner" ]] && { echo "${c_warn}$id est ${c_b}owner${c_0}${c_warn} : c'est à TOI de la faire (la fiche contient les commandes) — pas à un agent, même supervisé.${c_0}"; exit 1; }
-  local missing; missing="$(deps_unmet "$f")"
+  missing="$(deps_unmet "$f")"
   [[ -n "$missing" ]] && { echo "${c_err}Dépendances non faites :${c_0}$missing"; echo "Termine-les d'abord (agent status)."; exit 1; }
   [[ "$(status_of "$id")" == "done" ]] && { echo "$id est déjà validée."; exit 0; }
 
   echo "${c_b}Session supervisée sur $id${c_0} — $(fm "$f" title)"
-  echo "${c_dim}Tu vas voir l'agent travailler et pouvoir intervenir. À la fin :${c_0}"
+  echo "${c_dim}Secours : la boucle n'a pas su la faire seule. À la fin :${c_0}"
   echo "${c_dim}  1. relis le diff (git diff)   2. lance le gate toi-même   3. agent done $id${c_0}"
   echo
-  exec claude "Exécute la tâche décrite dans $f. Respecte strictement ses sections Rules, Steps et NEVER. C'est une tâche 'review' : fais le travail et commit, mais ne considère rien comme validé — un humain relira le diff. Termine en listant précisément les fichiers à relire."
+  exec claude "Exécute la tâche décrite dans $f. Respecte strictement ses sections Rules, Steps et NEVER, et ses décisions (.agent/DECISIONS.md : une décision non répondue s'implémente paramétriquement, marquée INDICATIVE(<id>)). Un humain relira le diff : fais le travail et commit, ne considère rien comme validé. Termine en listant précisément les fichiers à relire."
 }
 
 cmd_done() {
   [[ $# -eq 0 ]] && { echo "usage: agent done <id> [<id>…]"; exit 1; }
-  mkdir -p "$STATE/state"
+  mkdir -p "$STATE_DIR/state"
   local id f was note
   for id in "$@"; do
     f="$(task_file "$id")"
     [[ -z "$f" ]] && { echo "${c_err}Tâche $id introuvable.${c_0}"; continue; }
     was="$(status_of "$id")"
-    echo done > "$STATE/state/$id"
+    set_status "$id" done
     note=""; inbox_drop "$id" && note=" · entrée retirée de $INBOX"
     if progress_has "$id" "validé par le propriétaire"; then
       echo "${c_dim}$id : déjà validée${c_0}$note"
@@ -144,54 +225,82 @@ cmd_done() {
       echo "${c_ok}$id validée${c_0}$was · notée dans $PROGRESS$note"
     fi
   done
-  echo "Les tâches qui en dépendaient sont débloquées → ${c_b}agent status${c_0}"
+  echo "${c_dim}Secours seulement : la boucle n'attend jamais un agent done pour avancer.${c_0}"
 }
 
 cmd_status() {
   need_queue
-  local total=0 done=0 parked=0 human=0 running="" pending=0 unknown=""
-  local f id st risk
-  for f in $(queue_files); do
-    id="$(fm "$f" id)"; [[ -z "$id" ]] && continue
-    risk="$(fm "$f" risk)"; st="$(status_of "$id")"
-    (( total++ ))
+  local total=0 done=0 parked=0 owner=0 nrun=0 ready=0 pending=0 running="" unknown=""
+  local t id risk f st gate1 pr esc nopen line w tot dn ac bl ver planned waves=""
+  while IFS="$US" read -r t id risk _ _ f; do
+    [[ "$t" == T && -n "$id" ]] || continue
+    st="$(status_of "$id")"; total=$(( total + 1 ))
+    # NB: jamais `cond && (( x++ )) || (( y++ ))` — un post-incrément qui vaut 0
+    # sort en échec, donc la branche || s'exécute AUSSI : double comptage.
     case "$st" in
-      done) (( done++ )) ;;
-      blocked) (( parked++ )) ;;
-      needs-human) (( human++ )) ;;
-      running) running="$id — $(fm "$f" title)" ;;
-      # NB: jamais `cond && (( x++ )) || (( y++ ))` — un post-incrément qui vaut 0
-      # sort en échec, donc la branche || s'exécute AUSSI : double comptage.
-      pending) if [[ "$risk" == "auto" ]]; then (( pending++ )); else (( human++ )); fi ;;
+      done) done=$(( done + 1 )) ;;
+      blocked) parked=$(( parked + 1 )) ;;
+      needs-human) owner=$(( owner + 1 )) ;;
+      running) nrun=$(( nrun + 1 )); running="$running $id" ;;
+      ready) ready=$(( ready + 1 )) ;;
+      pending) if [[ "$risk" == owner ]]; then owner=$(( owner + 1 )); else pending=$(( pending + 1 )); fi ;;
       *) unknown="$unknown $id=$st"
-         if [[ "$risk" == "auto" ]]; then (( pending++ )); else (( human++ )); fi ;;
+         if [[ "$risk" == owner ]]; then owner=$(( owner + 1 )); else pending=$(( pending + 1 )); fi ;;
     esac
-  done
+  done < <(task_table | as_us)
+
+  gate1="$(policy decision_gate pending)"
+  nopen="$(dec_count open)"
+  pr="$(cat "$STATE_DIR/pr/_final" 2>/dev/null)"
+  esc="$(cat "$STATE_DIR/escalation" 2>/dev/null)"
 
   echo
-  echo "${c_b}QUEUE${c_0}   ${c_ok}$done faites${c_0} · ${c_err}$parked en échec${c_0} · ${c_warn}$human pour toi${c_0} · $pending restantes   ${c_dim}($total au total)${c_0}"
+  if [[ "$gate1" == approved* ]]; then line="${c_ok}✔${c_0} ${gate1#approved }"
+  else line="${c_warn}en attente${c_0} — $nopen décision(s) ouverte(s)"; fi
+  echo "${c_b}PORTES${c_0}    ① décisions : $line"
+  if [[ -n "$pr" ]]; then echo "          ② revue finale : ${c_b}$pr${c_0}"
+  else echo "          ② revue finale : ${c_dim}PR ouvert automatiquement en fin de run${c_0}"; fi
+  echo "${c_b}QUEUE${c_0}     ${c_ok}$done faites${c_0} · ${c_err}$parked en échec${c_0} · ${c_warn}$owner owner (porte finale)${c_0} · $pending restantes   ${c_dim}($total au total)${c_0}"
+  while IFS="$TAB" read -r w tot dn ac bl ver; do
+    [[ -z "$w" ]] && continue
+    if (( ver )); then waves="$waves ${c_ok}$w ✔${c_0} ·"
+    elif (( bl > 0 )); then waves="$waves ${c_err}$w ⏸ $dn/$tot${c_0} ·"
+    else waves="$waves $w ▶ $dn/$tot ·"; fi
+  done < <(graph waves | sort -n)
+  planned="$( [[ -f "$WAVES" ]] && grep -cE '\|[[:space:]]*planned[[:space:]]*\|' "$WAVES" || echo 0)"
+  (( planned > 0 )) && waves="$waves ${c_dim}$planned à trier (enchaînement auto)${c_0} ·"
+  [[ -n "$waves" ]] && echo "${c_b}VAGUES${c_0}   ${waves% ·}"
+  [[ -f "$DECISIONS" ]] && echo "${c_b}DÉCISIONS${c_0} $(dec_count answered) répondues · ${c_warn}$(dec_count deferred) différées${c_0} (sorties indicatives) · $nopen ouvertes"
   if [[ -n "$unknown" ]]; then
-    echo "${c_err}⚠  état inconnu${c_0} dans $STATE/state :${c_err}$unknown${c_0}"
-    echo "   ${c_dim}attendu : pending|running|done|blocked|needs-human — agent run ignore tout le reste${c_0}"
-    echo "   ${c_dim}corrige :  echo done > $STATE/state/<id>${c_0}"
+    echo "${c_err}⚠  état inconnu${c_0} dans $STATE_DIR/state :${c_err}$unknown${c_0}"
+    echo "   ${c_dim}attendu : $KNOWN_STATES — agent run ignore tout le reste${c_0}"
+    echo "   ${c_dim}corrige :  echo done > $STATE_DIR/state/<id>${c_0}"
   fi
-  [[ -f "$STATE/cost_usd" ]] && echo "${c_b}COÛT${c_0}    \$$(cat "$STATE/cost_usd")"
+  [[ -f "$STATE_DIR/cost_usd" ]] && echo "${c_b}COÛT${c_0}      \$$(cat "$STATE_DIR/cost_usd")"
 
-  if pgrep -f "autorun-queue.sh" >/dev/null 2>&1; then
-    echo "${c_b}EN COURS${c_0} ${c_ok}●${c_0} ${running:-démarrage...}"
-    local last; last="$(tail -n1 "$STATE/queue.log" 2>/dev/null | sed 's/^\[[^]]*\] //')"
-    [[ -n "$last" ]] && echo "        ${c_dim}$last${c_0}"
+  if [[ -n "$(runner_pid)" ]]; then
+    echo "${c_b}EN COURS${c_0}  ${c_ok}●${c_0} ${nrun} agent(s) :${running:- démarrage...}${ready:+ · $ready à intégrer}"
+    line="$(tail -n1 "$STATE_DIR/queue.log" 2>/dev/null | sed 's/^\[[^]]*\] //')"
+    [[ -n "$line" ]] && echo "          ${c_dim}$line${c_0}"
   else
-    echo "${c_b}EN COURS${c_0} ${c_dim}○ arrêté${c_0}"
+    echo "${c_b}EN COURS${c_0}  ${c_dim}○ arrêté${c_0}"
   fi
 
   echo
   echo "${c_b}À FAIRE MAINTENANT${c_0}"
-  local acted=0
+  local acted=0 sf pid
+  if [[ "$gate1" != approved* || "$nopen" -gt 0 ]]; then
+    echo "  ${c_warn}①${c_0}  Porte 1 : réponds en une fois dans ${c_b}$DECISIONS${c_0} (agent decisions), relis ${c_b}$PLAN_SUMMARY${c_0}, puis ${c_b}agent approve${c_0}"
+    acted=1
+  fi
+  if [[ -n "$esc" && -z "$(runner_pid)" ]]; then
+    echo "  ${c_err}⛔${c_0}  slice-review : $esc"
+    echo "      ${c_dim}détail dans $INBOX ; corrige puis :  agent run${c_0}"
+    acted=1
+  fi
   if (( parked > 0 )); then
     echo "  ${c_err}⏸${c_0}  $parked tâche(s) en échec :"
-    local sf pid
-    for sf in "$STATE"/state/*; do
+    for sf in "$STATE_DIR"/state/*; do
       [[ -e "$sf" ]] || continue
       [[ "$(cat "$sf")" == "blocked" ]] || continue
       pid="$(basename "$sf")"
@@ -200,64 +309,98 @@ cmd_status() {
     done
     acted=1
   fi
-  if (( human > 0 )); then
-    echo "  ${c_warn}👤${c_0} $human tâche(s) te sont réservées (deploys, décisions) → ${c_b}$INBOX${c_0}"
+  if [[ -n "$pr" ]]; then
+    echo "  ${c_ok}②${c_0}  Porte 2 : relis et merge ${c_b}$pr${c_0}"
+    (( owner > 0 )) && echo "      ${c_dim}puis les $owner tâche(s) owner listées dans le PR (deploys, suppressions…), et agent done <id>${c_0}"
     acted=1
-  fi
-  if (( pending == 0 && parked == 0 )); then
-    echo "  ${c_ok}✔${c_0}  Tout l'automatisable est fait → ${c_b}agent finish${c_0}"
+  elif (( pending == 0 && parked == 0 && nrun == 0 && ready == 0 )) && [[ "$gate1" == approved* ]]; then
+    echo "  ${c_ok}②${c_0}  Tout l'automatisable est fait → ${c_b}agent finish${c_0} (ouvre le PR final)"
     acted=1
-  elif (( pending > 0 )) && ! pgrep -f "autorun-queue.sh" >/dev/null 2>&1; then
-    echo "  ${c_ok}▶${c_0}  $pending tâche(s) prêtes → ${c_b}agent run${c_0}"
+  elif (( pending > 0 )) && [[ -z "$(runner_pid)" && "$gate1" == approved* && -z "$esc" ]]; then
+    echo "  ${c_ok}▶${c_0}  $pending tâche(s) restantes → ${c_b}agent run${c_0}"
     acted=1
   fi
   (( acted )) || echo "  ${c_dim}rien à faire, laisse tourner (agent logs pour regarder)${c_0}"
   echo
 }
 
+# ------------------------------------------------------------ porte 2 ---
 cmd_finish() {
-  echo "${c_b}Vérification avant merge${c_0}"
+  need_queue
+  [[ -n "$(runner_pid)" ]] && { echo "${c_err}Le run tourne encore — il ouvrira le PR final lui-même (agent status).${c_0}"; exit 1; }
+  local branch trunk fails=0 step cmd steps="" status_line body url left
+  branch="$(current_branch)"; trunk="$(trunk_branch)"
+  echo "${c_b}Porte 2 — vérification avant revue finale${c_0}"
   echo
-  local branch; branch="$(git rev-parse --abbrev-ref HEAD)"
-  echo "Branche : ${c_b}$branch${c_0}"
-  echo "Commits : $(git rev-list --count main.."$branch" 2>/dev/null || echo '?')"
-  git diff --stat main..."$branch" 2>/dev/null | tail -1
+  echo "Branche : ${c_b}$branch${c_0} → $trunk"
+  echo "Commits : $(git rev-list --count "$trunk".."$branch" 2>/dev/null || echo '?')"
+  git diff --stat "$trunk"..."$branch" 2>/dev/null | tail -1
   echo
-
-  local fails=0
-  for cmd in "npm test" "npm run build"; do
-    printf '  %-16s' "$cmd"
-    if $cmd >/dev/null 2>&1; then echo "${c_ok}OK${c_0}"; else echo "${c_err}ÉCHEC${c_0}"; fails=1; fi
-  done
-  echo
-
-  local human_left=0
-  # NB: testait `HUMAN-INBOX.md` à la racine alors qu'il lisait `.agent/…` :
-  # l'avertissement ne se déclenchait jamais.
-  [[ -f "$INBOX" ]] && human_left=$(grep -c '^## ' "$INBOX" 2>/dev/null || echo 0)
-  (( human_left > 0 )) && echo "  ${c_warn}⚠  $human_left entrée(s) dans $INBOX — deploys/décisions à faire avant ou après le merge${c_0}"
-
-  if (( fails )); then
-    echo "  ${c_err}✘ Ne pas merger : corrige les échecs ci-dessus d'abord.${c_0}"; exit 1
+  if [[ -z "$branch" ]] || is_protected_branch "$branch"; then
+    echo "${c_err}✘ '$branch' est le tronc ou une branche protégée : rien à proposer.${c_0}"; exit 1
   fi
+  left="$(state_table | awk -F'\t' '$3 == "running" || $3 == "ready"' | wc -l | tr -d ' ')"
+  (( left > 0 )) && echo "  ${c_warn}⚠  $left tâche(s) en cours ou à intégrer — relance agent run d'abord${c_0}"
 
-  echo "${c_b}Relis avant de merger${c_0}"
-  echo "  git log --oneline main..$branch"
-  echo "  git diff main...$branch"
+  echo "${c_b}Gate d'intégration${c_0} ${c_dim}(GATES.md : build + test + smoke)${c_0}"
+  for step in build test smoke; do
+    cmd="$(policy "integration_$step")"; [[ -z "$cmd" ]] && continue
+    printf '  %-6s %-40s' "$step" "$cmd"
+    if bash -c "$cmd" >/dev/null 2>&1; then echo "${c_ok}OK${c_0}"; steps="$steps+$step"
+    else echo "${c_err}ÉCHEC${c_0}"; fails=1; fi
+  done
+  if [[ -z "$steps" && "$fails" == 0 ]]; then
+    echo "  ${c_warn}aucun gate d'intégration déclaré dans $GATES${c_0}"
+    if [[ -f package.json ]]; then
+      for cmd in "npm test" "npm run build"; do
+        printf '  %-47s' "$cmd"
+        if $cmd >/dev/null 2>&1; then echo "${c_ok}OK${c_0}"; steps="$steps+${cmd##* }"; else echo "${c_err}ÉCHEC${c_0}"; fails=1; fi
+      done
+    fi
+  fi
   echo
-  echo "${c_b}Puis :${c_0}"
-  echo "  git checkout main && git merge $branch"
-  echo "  ${c_dim}# nettoyage${c_0}"
-  echo "  git worktree remove \"\$PWD\" 2>/dev/null; git branch -D \$(git branch --list 'parked/*' | tr -d ' ') 2>/dev/null"
+  local human_left=0
+  [[ -f "$INBOX" ]] && human_left=$(grep -c '^## ' "$INBOX" 2>/dev/null || echo 0)
+  (( human_left > 0 )) && echo "  ${c_warn}⚠  $human_left entrée(s) dans $INBOX — elles figurent dans le PR (owner à faire, parquées)${c_0}"
+  if (( fails )); then
+    echo "  ${c_err}✘ Pas de porte 2 sur du rouge : corrige les échecs ci-dessus d'abord.${c_0}"; exit 1
+  fi
+  status_line="vert (${steps#+}) @ $(git rev-parse --short HEAD), relancé par agent finish"
+  [[ -z "$steps" ]] && status_line="non déclaré @ $(git rev-parse --short HEAD)"
+  mkdir -p "$STATE_DIR/logs" "$STATE_DIR/pr"
+  body="$STATE_DIR/logs/final-pr.md"
+  final_pr_body "$status_line" > "$body"
+
+  pr_platform_init
+  if [[ "$(setting PR_MODE pr_mode stacked)" == off || "$_PR_PLATFORM" == none ]]; then
+    echo "${c_b}PR automatique indisponible${c_0} ${c_dim}(pr_mode=off, ou pas de gh/glab authentifié pour '$PUSH_REMOTE')${c_0}"
+    echo "  Corps du PR prêt : ${c_b}$body${c_0}"
+    echo "  Relis :  git log --oneline $trunk..$branch   /   git diff $trunk...$branch"
+    echo "  Puis :   git push $PUSH_REMOTE $branch   et ouvre le PR vers $trunk avec ce corps."
+    return 0
+  fi
+  if ! push_branch "$branch"; then echo "${c_err}✘ push de $branch impossible${c_0}"; exit 1; fi
+  url="$(pr_open "$trunk" "$branch" "[agent] $branch — $(state_table | awk -F'\t' '$3 == "done"' | wc -l | tr -d ' ') tâche(s) à revoir (porte 2)" "$body")"
+  [[ -z "$url" ]] && { echo "${c_err}✘ PR non ouvert (gh/glab) — corps prêt dans $body${c_0}"; exit 1; }
+  echo "$url" > "$STATE_DIR/pr/_final"
+  echo "${c_ok}◉ Porte 2 ouverte :${c_0} ${c_b}$url${c_0}"
+  if is_on "$(setting AUTO_MERGE auto_merge off)"; then
+    if pr_automerge "$url"; then echo "  auto-merge armé : fusion dès que la revue requise et les checks sont verts"
+    else echo "  ${c_warn}auto-merge non armé (protection de branche / plateforme)${c_0}"; fi
+  fi
+  echo "${c_dim}Après le merge : les tâches owner du PR, puis  git worktree remove \"\$PWD\" ; git branch -D \$(git branch --list 'parked/*' 'prior/*' | tr -d ' ')${c_0}"
 }
 
 case "${1:-status}" in
   run) shift; cmd_run "$@" ;;
   status|"") cmd_status ;;
-  logs) cmd_logs ;;
+  approve) shift; cmd_approve "$@" ;;
+  decisions) cmd_decisions ;;
+  preflight) cmd_preflight ;;
+  logs) shift; cmd_logs "$@" ;;
   retry) shift; cmd_retry "$@" ;;
   review) shift; cmd_review "$@" ;;
   done) shift; cmd_done "$@" ;;
   finish) cmd_finish ;;
-  *) echo "agent run | status | logs | retry <id> | review <id> | done <id> | finish"; exit 1 ;;
+  *) echo "agent approve | run | status | finish | preflight | decisions | logs [id] | retry <id> | review <id> | done <id>"; exit 1 ;;
 esac
