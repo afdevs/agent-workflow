@@ -721,8 +721,9 @@ assets/). Read SKILL.md, then its "Chain mode" section, and follow it exactly.
 
 - Wave $1 is integrated and verified: integration gate green (build + test + smoke).
 - Triage wave $2 as planned in $WAVES, grounded in the repository as it is NOW.$specs
-- $DECISIONS: answered rows bind. You may not ask anything: every new genuine
-  decision becomes a row with status \`deferred\` and a recommended default,
+- $DECISIONS: answered decisions bind. You may not ask anything: every new genuine
+  decision becomes a new section at the end of it, in the same format as the
+  others, with \`Status: deferred\`, an empty \`Answer:\` and a recommended option,
   and the tasks that depend on it list it in \`decisions:\`.
 - Emit tasks into $QUEUE_DIR/ with \`wave: $2\`, ids unique across the whole queue.
 - Update $WAVES (wave $2 → queued) and append a "Wave $2" section to $PLAN_SUMMARY.
@@ -1233,47 +1234,12 @@ harvest_decisions() { # harvest_decisions <id> <base> <sha>
     [[ -z "$q" ]] && continue
     k=$(( k + 1 )); rid="D-$id-$k"
     [[ -n "$(dec_row "$rid")" ]] && continue
-    [[ -f "$DECISIONS" ]] || cp "$TEMPLATES_DIR/DECISIONS.md" "$DECISIONS" 2>/dev/null \
-      || printf '# Decisions\n\n| id | question | options | default | impact | status | answer |\n|---|---|---|---|---|---|---|\n' > "$DECISIONS"
     dec_append "$rid" "$q" "${o:-?}" "${d:-?}" "soulevée par $id en cours de run" deferred
     printf '%s\n' "$(cat "$STATE_DIR/indicative/$id" 2>/dev/null) $rid" | sed 's/^ //' > "$STATE_DIR/indicative/$id.tmp" \
       && mv -f "$STATE_DIR/indicative/$id.tmp" "$STATE_DIR/indicative/$id"
     log "décision soulevée → $rid (deferred) : $q"
   done < <(git diff "$2" "$3" -- "$PROGRESS" 2>/dev/null | grep '^+' | grep 'DECISION-NEEDED:')
 }
-dec_append() { # dec_append <id> <question> <options> <défaut> <impact> <statut> — insère après la dernière ligne du registre
-  # Les cellules suivent l'ordre des colonnes de l'EN-TÊTE (le planificateur a
-  # pu les réordonner) ; ordre du modèle si le registre n'a pas encore de table.
-  awk -v id="$1" -v q="$2" -v o="$3" -v d="$4" -v im="$5" -v st="$6" '
-    function clean(x) { gsub(/\|/, "/", x); return x }
-    function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
-    { sub(/\r$/, ""); lines[NR] = $0 }
-    /^[ \t]*\|/ {
-      if (!intable) {
-        intable = 1; isid = 0; nc = split($0, h, "|")
-        for (k = 2; k <= nc; k++) { t = tolower(trim(h[k])); if (t == "id") isid = 1 }
-        if (isid) { delete hc; hn = 0
-          for (k = 2; k <= nc; k++) { t = tolower(trim(h[k])); if (t == "" && k == nc) break; hc[++hn] = t } }
-      }
-      if (isid) last = NR; next }
-    { intable = 0 }
-    function cell(t) {
-      if (t == "id") return id
-      if (t ~ /question/) return clean(q)
-      if (t ~ /option/) return clean(o)
-      if (t ~ /default|défaut|defaut/) return clean(d)
-      if (t ~ /impact/) return clean(im)
-      if (t ~ /status|statut/) return st
-      return ""
-    }
-    END {
-      if (hn) { row = "|"; for (k = 1; k <= hn; k++) row = row " " cell(hc[k]) " |" }
-      else row = "| " id " | " clean(q) " | " clean(o) " | " clean(d) " | " clean(im) " | " st " | |"
-      for (i = 1; i <= NR; i++) { print lines[i]; if (i == last) print row }
-      if (!last) print row }
-  ' "$DECISIONS" > "$DECISIONS.tmp" && mv -f "$DECISIONS.tmp" "$DECISIONS"
-}
-
 # ---------------------------------------------------- orchestrateur : tâches ---
 consec_fails=0
 park_task() { # park_task <id> <raison> [constats]

@@ -91,7 +91,7 @@ utile, pas d'interface) : pas de cérémonie pour un petit changement.
 
 ```bash
 agent plan <sources…>    # l'équipe planifie, sans te poser de question
-agent decisions          # le lot de décisions à trancher
+agent decisions          # le lot de décisions à trancher (--ask : y répondre une par une)
 agent approve [--yes]    # porte ① : approuver, publier jalons/épopées/tickets sur GitHub
                          #   (--yes : sans confirmation, requis hors terminal interactif)
 agent run                # la boucle de livraison (préflight d'abord)
@@ -146,7 +146,7 @@ cd ../monprojet-agent
 agent plan docs/besoin.md        # ou : agent plan "Un back-office pour gérer les remboursements"
 
 # 2. Porte ① — ~10 min
-agent decisions                  # réponds dans .agent/DECISIONS.md (ou laisse : défaut indicatif)
+agent decisions --ask            # réponds une par une (ou après « Answer: » dans .agent/DECISIONS.md)
 #   relis .agent/PLAN-SUMMARY.md (approche, couverture FR → tickets, décisions),
 #   au besoin docs/specs/<plan>/prd.md et docs/adr/
 agent approve                    # publie jalon M1, épopées et tickets sur GitHub
@@ -181,11 +181,30 @@ ou retire `develop` de la liste si tu la dédies aux agents.
 
 ### Répondre aux décisions
 
-Chaque ligne de `.agent/DECISIONS.md` a un défaut recommandé. Pour chacune :
+Le plus simple : `agent decisions --ask` pose les questions une par une dans le
+terminal (Entrée = l'option recommandée, une lettre ou du texte = ta réponse,
+`l` = plus tard, `p` = passer, `q` = quitter ; chaque réponse est enregistrée
+aussitôt).
 
-- `status: answered` + `answer` (vide = défaut accepté) → la décision **lie**
-  les tickets qui la citent ;
-- ou rien : `agent approve` la passe en `deferred`. La boucle l'implémente
+Ou dans le fichier : `.agent/DECISIONS.md` a une section par décision, avec ses
+options `a)`, `b)`… et l'option recommandée. Tu n'écris qu'après `Answer:` :
+
+```
+## D-05 — Which paid services may the course use?
+
+- a) Groq paid tier, R2, one voice service, capped at 10 USD a month
+- b) free tiers only
+
+Recommended: a — the report estimates cents per learner a month
+Impact: accounts to create, cost guard
+
+Answer: b, but allow R2
+Status: open          ← tenu à jour par les outils, inutile d'y toucher
+```
+
+- une lettre (`b`), une lettre et des précisions, ou tes propres mots → la
+  décision **lie** les tickets qui la citent ; `ok` = l'option recommandée ;
+- `later`, ou rien : `agent approve` la passe en `deferred`. La boucle l'implémente
   alors **paramétriquement** avec le défaut (un seul paramètre nommé à
   changer), marque chaque endroit `INDICATIVE(<id>)` et la liste dans les PR
   de release. Elle n'invente jamais une règle métier, et ne s'arrête jamais

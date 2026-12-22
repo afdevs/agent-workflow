@@ -65,36 +65,56 @@ answer.
 
 ## Step 3 — Write the rows
 
-`.agent/DECISIONS.md`, one row per decision, the ledger table last in the file:
+`.agent/DECISIONS.md`, one section per decision, appended at the end of the
+file (format: `references/task-format.md`):
 
 ```
-| id | question | options | default | impact | status | answer |
-|---|---|---|---|---|---|---|
-| D-01 | VAT rounding: per line or per invoice total? | per-line / per-invoice | per-invoice | p3-12, p3-14: invoice totals, PDF | open | |
-| D-02 | Keep or drop the legacy CSV export? | keep / drop after migration / drop now | keep | p3-20 exists or not | open | |
+## D-01 — VAT rounding: per line or per invoice total?
+
+- a) per line
+- b) per invoice total
+
+Recommended: b — totals must match the PDF the accountant already uses
+Impact: p3-12, p3-14: invoice totals, PDF
+
+Answer:
+Status: open
+
+## D-02 — Keep or drop the legacy CSV export?
+
+- a) keep
+- b) drop after the migration
+- c) drop now
+
+Recommended: a — two customers still download it weekly
+Impact: p3-20 exists or not
+
+Answer:
+Status: open
 ```
 
-- **question** — answerable in one line, with no context outside the row.
-- **options** — exhaustive and mutually exclusive, separated by ` / ` (never
-  `|`, which would break the table).
-- **default** — your recommendation, and you must be willing to defend it. If
-  there is no defensible default, say so in the PLAN-SUMMARY and order the row
-  first.
-- **impact** — which tasks change and how: the owner prioritizes by this.
-- **status** — `open` until answered; `answered` with `answer` filled (an
-  empty answer means the default was accepted); `deferred` when the owner
-  chooses not to decide now.
+- **question** — in the heading, answerable with no context outside the section.
+- **options** — exhaustive and mutually exclusive, one lettered bullet each,
+  so the owner can answer with one letter.
+- **Recommended** — your recommendation, and you must be willing to defend it.
+  If there is no defensible default, say so in the PLAN-SUMMARY and put the
+  decision first.
+- **Impact** — which tasks change and how: the owner prioritizes by this.
+- **Answer** — left empty: only the owner writes there (a letter, details,
+  `ok`, `later`).
+- **Status** — `open`; in chain mode `deferred`. A written answer counts as
+  answered.
 
 Tag rows mentally as **structural** (changes which tasks exist, their scope,
 order or risk — answer before emission, or emit with the default and say so)
 or **rule-level** (changes what the code computes — the loop reads the answer
-at run time, so it can stay open through emission). Put structural rows
+at run time, so it can stay open through emission). Put structural decisions
 first.
 
 ## Step 4 — Ask once
 
 **Unattended (plan mode, chain mode): skip this step entirely.** Nobody will
-answer: write the rows to `.agent/DECISIONS.md` (`open` in plan mode,
+answer: write the sections to `.agent/DECISIONS.md` (`open` in plan mode,
 `deferred` in chain mode), go on with the recommended defaults, and end with
 your STAGE/CHAIN line. Never end a turn with a question.
 
@@ -102,7 +122,7 @@ Interactive triage only — one message, three parts:
 
 1. **Setup** — queue mode (local / github / gitlab, with your recommendation
    and why), integration branch, anything about the run itself.
-2. **Decisions** — the rows, ordered by impact, each with its default.
+2. **Decisions** — the sections, ordered by impact, each with its default.
 3. **How to answer** — "reply inline (`D-01: per-line`), say *defaults are
    fine*, or edit `.agent/DECISIONS.md` directly. Anything you leave open
    becomes *deferred* at `agent approve`: implemented with the recommended
@@ -116,7 +136,7 @@ add it and ask once more, in one follow-up batch — never a third time.
 - Update each row (`answered` + `answer`), restate it in one line in the chat,
   and never re-ask it — re-asking a settled question destroys trust.
 - Structural answers reshape the emission; rule-level answers bind the tasks
-  that list the row in `decisions:`.
+  that list the decision in `decisions:`.
 - Vocabulary answers go to `CONTEXT.md`.
 
 ## The scan — what to look for in Phase 1

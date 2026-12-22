@@ -56,7 +56,7 @@ observes, it gets a `verify:` line.
   doc elsewhere, CONTEXT.md, technical convention) → resolve them yourself and
   list them in § Auto-resolved with the evidence. Do not ask.
 - **C**: Open decisions only the owner can make (keep vs delete, which of two
-  patterns wins, API shape, any business rule) → ledger rows in
+  patterns wins, API shape, any business rule) → ledger entries in
   `.agent/DECISIONS.md`, asked once in the batch. A **rule-level** C does not
   block emission: the task lists the row in `decisions:` and runs
   parametrically, indicative, if it stays unanswered. A **structural** C

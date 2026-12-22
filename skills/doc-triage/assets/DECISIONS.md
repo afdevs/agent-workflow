@@ -1,18 +1,16 @@
-# Decision ledger
+# Decisions
 
-The decisions only the owner can make — gathered in one batch by triage
-(doc-triage Phase 2), answered once at gate 1, never re-asked.
+The questions only you can answer, gathered in one batch before any code.
 
-How to answer, per row:
+**How to answer:** under each decision, write your choice after `Answer:`.
 
-- set `status` to `answered` and fill `answer` (an empty answer means the
-  recommended default is accepted);
-- or set it to `deferred`: the loop implements the path parametrically with
-  the recommended default and marks the output `INDICATIVE(<id>)`; the row
-  comes back in the release PRs. `agent approve` defers whatever is still `open`.
+- a letter: `b`. Or the letter plus details: `b, but only for Pro members`. Or your own words.
+- `ok` accepts the recommended option.
+- `later` (or leaving it empty) means decide later: the agents build it with the
+  recommended option, in a way that is easy to change, and mark it provisional.
+  It comes back in the release PRs.
 
-One row per decision, no `|` inside a cell (use `/`). Rows raised during the
-run (`D-<task>-<n>`) are appended as `deferred` by the orchestrator.
+Prefer the terminal? `agent decisions --ask` asks them one at a time.
+`Status:` is kept up to date for you.
 
-| id | question | options | default | impact | status | answer |
-|---|---|---|---|---|---|---|
+---

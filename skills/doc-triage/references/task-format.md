@@ -17,7 +17,7 @@ risk: auto|review|owner
 wave: 1                   # the slice it belongs to (default 1)
 deps: p1-00, p1-01        # ids; empty if none
 gate: npm test && ./scripts/check-ratchet.sh
-decisions: D-01, D-04     # ledger rows this task depends on (optional)
+decisions: D-01, D-04     # ledger entries this task depends on (optional)
 verify: POST /api/offers without billing address → 201, listed by GET /api/offers   # (optional)
 sensitive: money, security   # (optional) money|security|data|privacy|legal|…
 skeptics: 3               # (optional) explicit count, 1–5
@@ -42,7 +42,7 @@ Rules:
 - `wave` groups tasks into slices. A wave starts when the previous one has
   passed its integration gate; deps may only point at the same or an earlier
   wave.
-- `decisions` lists the ledger rows whose answer the task needs. The runner
+- `decisions` lists the ledger entries whose answer the task needs. The runner
   injects each row's current status into the task's prompt at launch:
   answered → binding; open/deferred → implement parametrically, mark
   `INDICATIVE(<id>)`, keep going.
@@ -146,25 +146,41 @@ A rule the agent discovers that no row covers: same treatment with
 DECISION-NEEDED: <question> | <options> | <recommended default>
 ```
 
-— which the orchestrator turns into a `deferred` ledger row (`D-<task>-<n>`)
+— which the orchestrator turns into a `deferred` ledger entry (`D-<task>-<n>`)
 when it integrates the task. The release PRs list every deferred row and every
 `INDICATIVE(` marker (`git grep -n 'INDICATIVE('`). Skeptics treat a rule that
 is neither answered nor marked as a Blocking finding.
 
 ## `.agent/DECISIONS.md` — the ledger
 
-Template: `assets/DECISIONS.md`. Free text first (how to answer), the ledger
-table **last**. Columns, in this order:
+Template: `assets/DECISIONS.md` (how to answer), then **one section per
+decision**, appended at the end — made to be answered by hand:
 
-| column | content |
-|---|---|
-| `id` | `D-01`…; chain mode uses `D-w<N>-<k>`; the runner `D-<task>-<k>` |
-| `question` | answerable in one line, no `|` inside (use `/`) |
-| `options` | exhaustive, ` / `-separated |
-| `default` | the recommended default — applied if the row is not answered |
-| `impact` | the tasks and behavior it changes |
-| `status` | `open` → `answered` or `deferred` (`agent approve` defers what is still open) |
-| `answer` | the owner's answer; empty + `answered` = default accepted |
+```
+## D-01 — VAT rounding: per line or per invoice total?
+
+- a) per line
+- b) per invoice total
+
+Recommended: b — why, in one line
+Impact: p3-12, p3-14: invoice totals, PDF
+
+Answer:
+Status: open
+```
+
+- **id** — `D-01`…; chain mode uses `D-w<N>-<k>`; the runner `D-<task>-<k>`.
+- **question** — in the heading, answerable on its own.
+- **options** — exhaustive, one `- a) …` bullet each.
+- **Recommended** — the option applied if nobody answers, and why.
+- **Impact** — the tasks and behavior it changes.
+- **Answer** — the owner's only line: a letter, a letter plus details, their
+  own words, `ok` (= recommended) or `later`. Agents never write here.
+- **Status** — `open` | `answered` | `deferred`, maintained by the tools: a
+  written answer counts as `answered`; `agent approve` defers what is empty.
+
+The old one-table format (`| id | question | … |`) is still read, and
+converted to sections the first time a tool writes the ledger.
 
 ## `.agent/GATES.md` — the gate policy
 

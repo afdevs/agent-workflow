@@ -191,17 +191,27 @@ Answer yourself every question that the repository, the owner's request or the
 upstream artifacts answer, and say where the answer came from. A question only
 the owner can answer — scope, a business rule (pricing, tax, eligibility,
 limits, retention, permissions, legal wording), a trade-off with no defensible
-default — becomes ONE row appended to the table in $DECISIONS:
+default — becomes ONE section appended at the end of $DECISIONS, exactly:
 
-| D-NN | question | options | recommended default — why | impact | open | |
+## D-NN — the question, answerable on its own?
 
-Continue the existing numbering; never duplicate a row already there. Then go on
+- a) first option
+- b) second option
+
+Recommended: a — why
+Impact: what it changes (tickets, behavior)
+
+Answer:
+Status: open
+
+Continue the existing numbering; never duplicate a decision already there.
+Leave "Answer:" empty: only the owner writes there. Then go on
 AS IF the recommended default were accepted, and cite the row (D-NN) wherever
 you relied on it. Keep the batch short: only questions whose answer changes the
 product or the plan. The owner answers the whole ledger once, before any code.
 
 ## Boundaries
-- Write only: $(stage_paths "$st"), and rows in $DECISIONS.
+- Write only: $(stage_paths "$st"), and new sections in $DECISIONS.
 - Never write application code. Never run git commit, push, reset or checkout:
   the orchestrator commits each stage.
 
@@ -604,7 +614,7 @@ plan_report() {
     echo "  Décisions      : ${c_b}$n_open à trancher${c_0} (chacune avec un défaut recommandé)"
     echo
     echo "${c_b}PORTE 1${c_0} — la seule fois où l'on t'attend avant le code :"
-    echo "  1. ${c_b}agent decisions${c_0} — réponds dans $DECISIONS (ou laisse : le défaut s'applique, marqué indicatif)"
+    echo "  1. ${c_b}agent decisions --ask${c_0} — réponds une par une (ou après « Answer: » dans $DECISIONS ; sans réponse : l'option recommandée, marquée provisoire)"
     echo "  2. relis ${c_b}$PLAN_SUMMARY${c_0} (et, au besoin, $SPEC/prd.md + les ADR)"
     echo "  3. ${c_b}agent approve${c_0} — publie jalons, épopées et tickets sur GitHub"
     echo "  4. ${c_b}tmux new -d -s run 'agent run'${c_0}"
