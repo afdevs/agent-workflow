@@ -251,6 +251,14 @@ continue. Le PR de release porte un instantané `<intégration>-m<n>` : ce que
 tu relis est exactement ce qui a été vérifié, même si la boucle a avancé
 depuis. Un PR de release englobe les précédents non fusionnés.
 
+**Fusionne une release avec « Create a merge commit », jamais en squash ni en
+rebase** : le jalon suivant contient ces mêmes commits, et git ne les
+reconnaîtrait plus dans le tronc (conflits). Déjà squashé M1 ? Si
+`git diff <intégration>-m1 origin/main` est vide (le tronc ne contient rien
+d'autre), run arrêté : `git fetch && git merge -s ours origin/main` sur la
+branche d'intégration. Sinon, un `git merge origin/main` normal, conflits
+résolus à la main.
+
 ## Quand ça se passe mal
 
 | Situation | Quoi faire |
@@ -286,8 +294,10 @@ depuis. Un PR de release englobe les précédents non fusionnés.
 
 Deploys, suppressions que git ne sait pas rendre (`rm` est bloqué ; supprimer un
 fichier suivi avec `git rm`, sur la branche du ticket, reste permis et relu),
-réécriture d'historique git, migrations en prod, secrets, push. Bloqués mécaniquement (`--disallowedTools`) ou classés
-`owner` au triage ; l'équipe de planification n'a ni commit ni push. Le push
+réécriture d'historique git, migrations en prod, secrets, push : refusés par
+`--disallowedTools` ou classés `owner` au triage. **Attention à ce que ça vaut**
+(voir « Garde-fous ») : ces refus arrêtent un agent de bonne foi, ce n'est pas
+un bac à sable. L'équipe de planification n'a ni commit ni push. Le push
 est fait par l'orchestrateur, jamais vers une branche protégée
 (`PROTECTED_BRANCHES`, le tronc compris) ; il ne force (`--force-with-lease`)
 que les branches dont il est le seul auteur : `task/<id>` et les instantanés
@@ -307,6 +317,7 @@ que les branches dont il est le seul auteur : `task/<id>` et les instantanés
 | `auto_chain` | `on` | trier seul le jalon suivant |
 | `slice_review` | `on-failure` | `after-slice` = une pause, après la tranche verticale vérifiée |
 | `skeptics_default` / `_review` / `_sensitive` | 1 / 2 / 3 | relecteurs par ticket |
+| `secret_allow` | — | chemins (globs) exemptés du contrôle des secrets, ex. `tests/fixtures/*` |
 | `trunk` | origin/HEAD | base des PR de release |
 | `plan` / `spec_dir` / `adr_dir` | écrits par `agent plan` | nom du plan, dossier des specs, dossier des ADR |
 | `project` / `prototype` | détectés par `agent plan` | `greenfield` / `brownfield` ; chemin de la maquette |
@@ -383,7 +394,9 @@ correspondante, quelle que soit la classe.
 - **Vérification e2e** : `verify:` dans la fiche = un scénario joué sur
   l'appli qui tourne, pas sur les tests. Skill : `skills/verify/SKILL.md`.
 - **Ratchet** : gate sur un métrique qui part sale — le compte ne doit jamais
-  remonter. `scripts/check-ratchet.sh`.
+  remonter. `scripts/check-ratchet.sh` : `--init` une fois dans le checkout
+  principal, sans option dans le gate des tickets, `--tighten` dans
+  `integration_test` (seul le travail intégré resserre le compte).
 - **Indicatif** : sortie implémentée avec le défaut recommandé d'une décision
   non tranchée, marquée `INDICATIVE(<id>)`. `git grep -n 'INDICATIVE('` les
   liste toutes.
@@ -427,7 +440,21 @@ dépôt, décision structurelle sans défaut défendable), c'est un slice-review
 - **Rate limits** : détection de la limite, attente jusqu'au reset annoncé,
   partagée entre tous les workers. C'est une attente, pas un contournement.
 - **`--disallowedTools`** : `git push`, `filter-repo`, `reset`, `rebase`,
-  `rm`, `supabase *` bloqués mécaniquement (`git rm` reste permis aux développeurs). Les sceptiques et la vérification
+  `rm`, `supabase *` refusés (`git rm` reste permis aux développeurs). C'est une
+  comparaison de préfixes, pas un bac à sable : `find -delete` ou un script
+  python passent. Pour du code ou des documents non fiables, lance la boucle
+  dans un conteneur ou une VM, avec des accès limités.
+- **Push coupé dans git** : l'environnement de chaque agent rend toute URL de
+  push inutilisable, quelle que soit la façon d'appeler git (`git -C . push`,
+  python…). Un agent qui chercherait à défaire cette config le pourrait ; `gh`
+  n'est pas coupé.
+- **Politique intouchable** : un ticket qui modifie `GATES.md`, `DECISIONS.md`,
+  `WAVES.md`, `EPICS.md`, la queue ou l'inbox voit ces fichiers rétablis avant son gate.
+- **Secrets** : avant tout push, le diff et l'historique de `task/<id>` sont
+  contrôlés (`.env`, `.env.local`, clés privées, jetons reconnaissables). Trouvé
+  = renvoyé au développeur, rien n'est poussé. Filet étroit : garde aussi la
+  protection de push de GitHub ou gitleaks.
+- **Relecteurs** : les sceptiques et la vérification
   n'ont pas Write/Edit, et tout ce qu'ils modifieraient est annulé ; l'équipe
   de planification n'a ni commit, ni push, ni checkout.
 - **Parking** : une tâche qui échoue (gate, sceptiques, vérification) est
@@ -437,6 +464,13 @@ dépôt, décision structurelle sans défaut défendable), c'est un slice-review
   workers adoptés ou repris dans leur worktree, rien ne se perd.
 - **NEVER lists** : si une étape semble exiger un item NEVER, l'agent écrit le
   blocage dans PROGRESS.md et s'arrête — il n'improvise pas autour.
+
+## Tester le runner
+
+`tests/run.sh` (une dizaine de secondes) : de faux `claude` et `gh`, des dépôts
+jetables, ni réseau ni modèle. À lancer après toute modification des scripts,
+puis un court run réel sur un dépôt jetable : les faux CLI ne montrent pas tout.
+Jamais pendant qu'un run utilise ces mêmes scripts.
 
 ## Par système d'exploitation
 

@@ -47,3 +47,7 @@ a gate to get through.
 - Never push, switch branches, rewrite history or touch anything on the
   ticket's NEVER list. Delete tracked files with `git rm` (plain `rm` is
   blocked), and only the files the ticket is about.
+- Never commit a secret or a `.env` file: read the value from the environment
+  and document its name in `.env.example`. The diff is checked before any push.
+- Under `.agent/`, write only the progress file. The gates, decisions, waves
+  and queue are the orchestrator's: any change to them is reverted.
