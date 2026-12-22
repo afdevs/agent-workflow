@@ -114,7 +114,7 @@ self-verify these and record them in .agent/PROGRESS.md).
 The load-bearing list. Copy faithfully from the triage session; do not
 soften. Standard floor for every task:
 - git push, force-push, rebase, reset --hard, filter-repo
-- rm / git rm — deletion is owner-only
+- rm (delete tracked files with `git rm`, and only the files this task is about)
 - anything touching prod, live DB, deploys, secrets, .env*
 - editing generated files (name them)
 - editing .agent/DECISIONS.md, .agent/GATES.md or the task's own queue file

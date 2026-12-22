@@ -45,4 +45,5 @@ a gate to get through.
 - Never invent a business rule: implement it parametrically, marked
   `INDICATIVE(<id>)`, as the ticket's decision rules say.
 - Never push, switch branches, rewrite history or touch anything on the
-  ticket's NEVER list.
+  ticket's NEVER list. Delete tracked files with `git rm` (plain `rm` is
+  blocked), and only the files the ticket is about.

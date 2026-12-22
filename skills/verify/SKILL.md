@@ -40,8 +40,9 @@ and say that you derived it.
    Capture every command verbatim and its output.
 5. **Check the outcome exactly.** Then one adjacent negative case when it is
    cheap (invalid input rejected, unauthorized caller refused).
-6. **Clean up.** Kill what you started, by PID. Remove temp files you created
-   outside `.agent/run/`.
+6. **Clean up.** Kill what you started, by PID. Put any scratch file under
+   `.agent/run/tmp/` (ignored by git, and `rm` is not available to you);
+   the orchestrator discards everything else you leave in the worktree.
 
 ## Rules
 

@@ -161,7 +161,7 @@ $GATES as they are: plan, spec_dir, adr_dir, project, prototype, decision_gate.
 EOF
 [[ -n "$protos" ]] && cat <<EOF
 Every ticket that builds or changes a screen carries \`ref:\` (its prototype
-page, e.g. \`ref: ${protos%% *}<page>.html\`) and a \`verify:\` scenario: the
+page, e.g. \`ref: $(case "${protos%% *}" in *.html|*.htm) echo "${protos%% *}" ;; *) echo "${protos%% *}<page>.html" ;; esac)\`) and a \`verify:\` scenario: the
 developer, the reviewer and QA all check the result against that page.
 EOF
 ;;
@@ -216,9 +216,11 @@ EOF
 src_kind() { # prototype (du HTML) | document
   local p="$1"
   if [[ -d "$p" ]]; then
-    [[ -n "$(find "$p" -maxdepth 3 \( -iname '*.html' -o -iname '*.htm' \) -not -path '*/node_modules/*' 2>/dev/null | head -n 1)" ]] \
-      && { echo prototype; return; }
-    echo document; return
+    local nh nm
+    nh="$(find "$p" -maxdepth 3 \( -iname '*.html' -o -iname '*.htm' \) -not -path '*/node_modules/*' 2>/dev/null | wc -l | tr -d ' ')"
+    nm="$(find "$p" -maxdepth 3 \( -iname '*.md' -o -iname '*.pdf' -o -iname '*.docx' -o -iname '*.txt' \) -not -path '*/node_modules/*' 2>/dev/null | wc -l | tr -d ' ')"
+    if (( nh > 0 && nh >= nm )); then echo prototype; else echo document; fi
+    return
   fi
   case "$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')" in *.html|*.htm) echo prototype ;; *) echo document ;; esac
 }
@@ -238,7 +240,7 @@ src_place() { # src_place <chemin> <genre> → chemin dans le dépôt
     [[ -d "$p" ]] && p="$p/"; echo "$p"; return 0
   fi
   if [[ "$2" == prototype ]]; then dest="$SPEC/prototype"; else dest="$SPEC/sources"; fi
-  mkdir -p "$dest"; dest="$dest/$(basename "$p")"
+  mkdir -p "$dest"; dest="$dest/$(basename "$p" | tr ' ' '-')"
   rm -rf "$dest"
   if [[ -d "$p" ]]; then
     cp -R "$p" "$dest" && rm -rf "$dest/.git" && find "$dest" -name node_modules -type d -prune -exec rm -rf {} + 2>/dev/null
@@ -302,6 +304,42 @@ plan_manifest() { # plan_manifest <idée> [sources…] → input.md sur stdout
   fi
 }
 
+# Une étape est faite quand elle a ABOUTI (DONE ou SKIP), pas quand son fichier
+# existe : un artefact partiel (timeout, BLOCKED) se refait à la reprise.
+# Le registre $SPEC/.stages est commité avec le plan.
+stage_mark() { # stage_mark <étape> done|skip
+  local f="$SPEC/.stages"
+  { [[ -f "$f" ]] && grep -v "^$1 " "$f"; echo "$1 $2"; } > "$f.tmp"; mv -f "$f.tmp" "$f"
+}
+stage_unmark() { local f="$SPEC/.stages"; [[ -f "$f" ]] || return 0; grep -v "^$1 " "$f" > "$f.tmp"; mv -f "$f.tmp" "$f"; }
+stage_state() { # → done | skip | vide
+  if [[ -f "$SPEC/.stages" ]]; then awk -v s="$1" '$1 == s { print $2 }' "$SPEC/.stages" | tail -n1; return; fi
+  # plan d'avant le registre : un artefact présent vaut étape faite
+  [[ -s "$(stage_artifact "$1")" ]] && { [[ "$1" != planner || -n "$(queue_files)" ]]; } && echo done
+  return 0
+}
+# Re-planifier : l'ancienne queue part de côté (le planificateur ne peut pas
+# supprimer de fichiers, et des tickets périmés tourneraient). Refusé une fois
+# le run commencé : ce qui est fait ou en cours ne se jette pas.
+plan_reset_queue() {
+  local f st n=0 bak
+  for f in "$STATE_DIR"/state/*; do
+    [[ -e "$f" ]] || continue
+    st="$(cat "$f")"; case "$st" in done|running) n=$(( n + 1 )) ;; esac
+  done
+  if (( n > 0 )); then
+    log "✘ $n ticket(s) déjà faits ou en cours : re-planifier jetterait leur travail."
+    log "  → le jalon suivant se planifie seul (auto_chain) ; pour un nouveau plan : une nouvelle branche"
+    return 1
+  fi
+  [[ -n "$(queue_files)$(ls "$WAVES" "$EPICS" "$PLAN_SUMMARY" 2>/dev/null)" ]] || return 0
+  bak="$STATE_DIR/prev-plan/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$bak"
+  [[ -d "$QUEUE_DIR" ]] && mv "$QUEUE_DIR" "$bak/queue"
+  for f in "$WAVES" "$EPICS" "$PLAN_SUMMARY"; do [[ -f "$f" ]] && mv "$f" "$bak/"; done
+  rm -rf "$STATE_DIR/state" "$STATE_DIR/attempts"
+  log "· ancienne queue mise de côté : $bak"
+}
+
 # Le front-matter d'un artefact (research: none, ui: no…).
 art_fm() { [[ -f "$1" ]] && fm "$1" "$2" | tr '[:upper:]' '[:lower:]'; }
 
@@ -315,6 +353,9 @@ plan_commit() { # plan_commit <message>
   (( ${#paths[@]} )) || return 0
   [[ -n "$(git status --porcelain --untracked-files=all -- "${paths[@]}" ":(exclude)$STATE_DIR" 2>/dev/null)" ]] || return 0
   git add -A -- "${paths[@]}" ":(exclude)$STATE_DIR" >/dev/null 2>&1
+  # Les sources copiées (maquette, documents) entrent même si le .gitignore du
+  # projet les exclut (dist/, build/…) : sinon les worktrees ne les auraient pas.
+  for p in "$SPEC/prototype" "$SPEC/sources"; do [[ -d "$p" ]] && git add -f -- "$p" >/dev/null 2>&1; done
   if git commit -q -m "docs(plan): $1" -- "${paths[@]}" ":(exclude)$STATE_DIR" >>"$LOG" 2>&1; then
     log "commit : docs(plan): $1"
   else
@@ -336,21 +377,23 @@ run_stage() { # run_stage <étape> → 0 | 1 échec
   log "▶ $(stage_title "$st") → $art"
   run_agent "plan-$st" "$PWD" "$PLAN_MODEL" "$PLAN_TURNS" "$PLAN_TIMEOUT" "$PLAN_TOOLS" "$(stage_prompt "$st")" "$st"
   rc=$?
+  (( rc == 77 )) && return 1
   text="$(result_text "$LAST_JSON")"; printf '%s\n' "$text" > "$RUN_DIR/$st.md"
   (( rc != 0 )) && explain_failure "$rc" "$PLAN_TIMEOUT"
   strays="$(plan_strays)"
   [[ -n "$strays" && "$strays" != "$before" ]] && log "⚠ $st a écrit hors de son périmètre (non commité) : $strays"
   v="$(verdict_of "$text" STAGE)"; why="$(verdict_rest "$text" STAGE)"
   case "$v" in
-    SKIP) log "· $st : rien à faire — ${why:-sans raison}"; plan_commit "$st (sans objet : ${why:-—})"; return 0 ;;
-    BLOCKED) plan_commit "$st (partiel)"; log "✘ $st bloquée — ${why:-sans raison} (rapport : $RUN_DIR/$st.md)"; return 1 ;;
+    SKIP) log "· $st : rien à faire — ${why:-sans raison}"; stage_mark "$st" skip; plan_commit "$st (sans objet : ${why:-—})"; return 0 ;;
+    BLOCKED) stage_unmark "$st"; plan_commit "$st (partiel)"; log "✘ $st bloquée — ${why:-sans raison} (rapport : $RUN_DIR/$st.md)"; return 1 ;;
     DONE) ;;
     *)
       if (( rc == 0 )) && [[ -s "$art" ]]; then log "⚠ $st sans ligne STAGE: lisible — artefact présent, accepté"
       else log "✘ $st n'a pas abouti (rc=$rc${FAIL_REASON:+, $FAIL_REASON}) — rapport : $RUN_DIR/$st.md"; return 1; fi ;;
   esac
   if [[ ! -s "$art" ]]; then log "✘ $st annonce DONE mais $art est vide ou absent"; return 1; fi
-  if [[ "$st" == planner ]] && ! planner_checks; then return 1; fi
+  if [[ "$st" == planner ]] && ! planner_checks; then stage_unmark "$st"; return 1; fi
+  stage_mark "$st" done
   plan_commit "$st"
   log "✔ $st"
   return 0
@@ -414,7 +457,10 @@ plan_main() {
       --no-ux) noux=1; shift ;;
       -h|--help) plan_usage; return 0 ;;
       -*) echo "option inconnue : $1" >&2; plan_usage >&2; return 1 ;;
-      *) if [[ -e "$1" ]]; then srcs+=("$1"); else idea="${idea:+$idea }$1"; fi
+      *) # un chemin relatif s'entend depuis le dossier où l'on a lancé la commande
+         if [[ "$1" != /* && -e "${AGENT_ORIG_PWD:-$PWD}/$1" ]]; then
+           srcs+=("$(cd "$(dirname "${AGENT_ORIG_PWD:-$PWD}/${1%/}")" && pwd)/$(basename "${1%/}")")
+         elif [[ -e "$1" ]]; then srcs+=("$1"); else idea="${idea:+$idea }$1"; fi
          input="${input:+$input }$1"; shift ;;
     esac
   done
@@ -430,6 +476,14 @@ plan_main() {
     return 1
   fi
 
+  claude_logged_in
+  if (( $? == 1 )); then
+    echo "profil Claude ${CLAUDE_CONFIG_DIR:-par défaut (~/.claude)} NON CONNECTÉ — l'équipe ne pourrait pas travailler." >&2
+    echo "→ $(claude_profiles_hint)" >&2
+    echo "→ ou : claude, puis /login" >&2
+    return 1
+  fi
+  rm -f "$STATE_DIR/auth_failed"
   mkdir -p "$AGENT_DIR"
   [[ -f "$GATES" ]] || cp "$TEMPLATES_DIR/GATES.md" "$GATES"
   [[ -f "$DECISIONS" ]] || cp "$TEMPLATES_DIR/DECISIONS.md" "$DECISIONS"
@@ -484,9 +538,14 @@ plan_main() {
   [[ -z "$input$from$only" && "$(policy plan_team)" == quick ]] && quick=1
   if (( quick )); then policy_set plan_team quick; else policy_set plan_team full; fi
   stages="$PLAN_STAGES"
-  (( quick )) && stages="planner"
+  # --from / --only explicites priment sur --quick (sinon rien ne tournerait).
+  (( quick )) && [[ -z "$only" && ( -z "$from" || "$from" == planner ) ]] && stages="planner"
   [[ -n "$only" ]] && stages="$only"
   PLAN_PHASE=1; RUN_DIR="$STATE_DIR/logs/plan"; mkdir -p "$RUN_DIR"; LOG_TAG="plan"
+  # Plan d'avant le registre des étapes : on le reconstruit une fois, d'après les artefacts.
+  if [[ ! -f "$SPEC/.stages" ]]; then
+    for st in $PLAN_STAGES; do [[ "$(stage_state "$st")" == done ]] && echo "$st done"; done > "$SPEC/.stages"
+  fi
   log "=== plan « $(plan_name) » | $(policy project) | $SPEC | ADR : $ADR_DIR | modèle $PLAN_MODEL | étapes : $stages ==="
   [[ -n "$(src_list prototype)" ]] && log "maquette : $(src_list prototype) — les écrans en sont extraits, ses données sont factices"
   [[ -n "$(src_list document)" ]] && log "document(s) : $(src_list document) — adoptés, pas réécrits"
@@ -500,9 +559,14 @@ plan_main() {
       (( started )) || { log "· $st : gardée (--from $from)"; continue; }
       redo=1
     fi
-    if (( ! redo )) && [[ -s "$(stage_artifact "$st")" ]]; then
-      [[ "$st" != planner || -n "$(queue_files)" ]] && { log "· $st : déjà faite ($(stage_artifact "$st"))"; continue; }
+    if (( ! redo )); then
+      case "$(stage_state "$st")" in
+        done) log "· $st : déjà faite ($(stage_artifact "$st"))"; continue ;;
+        skip) log "· $st : déjà jugée sans objet"; continue ;;
+      esac
     fi
+    stage_unmark "$st"
+    if [[ "$st" == planner ]]; then plan_reset_queue || return 1; fi
     if [[ "$st" == researcher ]] && { (( nores )) || [[ "$(art_fm "$SPEC/brief.md" research)" == none ]]; }; then
       if (( nores )); then log "· researcher : sautée (--no-research)"; else log "· researcher : sans objet (brief : research: none)"; fi
       continue
