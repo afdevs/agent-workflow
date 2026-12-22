@@ -9,7 +9,7 @@ How to answer, per row:
   recommended default is accepted);
 - or set it to `deferred`: the loop implements the path parametrically with
   the recommended default and marks the output `INDICATIVE(<id>)`; the row
-  comes back in the final PR. `agent approve` defers whatever is still `open`.
+  comes back in the release PRs. `agent approve` defers whatever is still `open`.
 
 One row per decision, no `|` inside a cell (use `/`). Rows raised during the
 run (`D-<task>-<n>`) are appended as `deferred` by the orchestrator.

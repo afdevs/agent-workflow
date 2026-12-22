@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# agent — front-end unique du workflow. Deux portes humaines, le reste tourne seul.
+# agent — front-end unique du workflow. Une équipe d'agents planifie, code, relit,
+# vérifie et intègre ; toi, tu tranches au début et tu fusionnes les releases.
 #
-#   agent approve      porte 1 : approuver le lot de décisions + le plan
-#   agent run          lancer la boucle (préflight vérifié d'abord)
+#   agent plan <doc|"idée">  l'équipe planifie : brief, recherche, PRD, UX,
+#                      architecture + ADR, jalons/épopées/tickets — questions en un lot
+#   agent approve      porte 1 : répondre au lot de décisions, approuver le plan,
+#                      publier jalons/épopées/tickets sur GitHub
+#   agent run          lancer la boucle : un PR relu par ticket, une release par jalon
 #   agent status       où j'en suis, et quoi faire maintenant
-#   agent finish       porte 2 : gate d'intégration + PR final
+#   agent finish       release à la main (gate d'intégration + PR vers le tronc)
+#   agent sync         republier sur GitHub ce qui manque (jalons, épopées, tickets)
 #
 #   agent preflight    tout vérifier sans rien lancer
 #   agent decisions    le registre des décisions
@@ -25,8 +30,24 @@ source "$HERE/lib/common.sh"
 need_queue() {
   [[ -n "$(queue_files)" ]] && return 0
   echo "${c_err}Aucune queue trouvée dans $QUEUE_DIR/${c_0}"
-  echo "→ Lance d'abord le triage :  ${c_b}claude${c_0}  puis demande le tri de ton document avec doc-triage"
+  echo "→ Fais planifier l'équipe :  ${c_b}agent plan docs/mon-besoin.md${c_0}   (ou  ${c_b}agent plan \"une idée en une phrase\"${c_0})"
+  echo "  ou trie un document existant en interactif :  ${c_b}claude${c_0}  puis « trie ce doc avec doc-triage »"
   exit 1
+}
+
+cmd_plan() {
+  [[ -n "$(runner_pid)" ]] && { echo "${c_err}Un run tourne déjà sur ce dépôt (agent status).${c_0}"; exit 1; }
+  exec "$HERE/autorun-queue.sh" plan "$@"
+}
+cmd_sync() {
+  need_queue
+  if ! tracker_on; then
+    echo "${c_warn}Rien à publier :${c_0} tracker=$(setting TRACKER tracker auto), plateforme $(pr_platform), QUEUE_MODE=$QUEUE_MODE"
+    echo "${c_dim}(il faut un remote GitHub, gh authentifié, QUEUE_MODE=local et tracker≠off)${c_0}"
+    exit 1
+  fi
+  echo "Publication sur GitHub (${GH_REPO:-dépôt du remote $PUSH_REMOTE}) : jalons, épopées, tickets…"
+  echo "${c_ok}✔ $(tk_sync) ticket(s) publié(s)${c_0} — les autres l'étaient déjà."
 }
 
 cmd_run() {
@@ -108,7 +129,11 @@ cmd_approve() {
   who="$(git config user.name 2>/dev/null || echo "$USER")"
   gates_stamp "approved $(date +%F) by $who ($answered answered, $(dec_count deferred) deferred)"
   echo "${c_ok}✔ Porte 1 franchie.${c_0} $(policy decision_gate)"
-  echo "→ ${c_b}agent run${c_0}   (le runner commite .agent/ au démarrage)"
+  if tracker_on; then
+    echo "Publication sur GitHub : jalons, épopées, tickets…"
+    echo "${c_ok}✔ $(tk_sync) ticket(s) publié(s)${c_0} ${c_dim}(agent sync pour réessayer ce qui aurait échoué)${c_0}"
+  fi
+  echo "→ ${c_b}tmux new -d -s run 'agent run'${c_0}   (le runner commite .agent/ au démarrage)"
 }
 
 cmd_decisions() {
@@ -231,7 +256,7 @@ cmd_done() {
 cmd_status() {
   need_queue
   local total=0 done=0 parked=0 owner=0 nrun=0 ready=0 pending=0 running="" unknown=""
-  local t id risk f st gate1 pr esc nopen line w tot dn ac bl ver planned waves=""
+  local t id risk f st gate1 pr esc nopen line w tot dn ac bl ver planned waves="" n
   while IFS="$US" read -r t id risk _ _ f; do
     [[ "$t" == T && -n "$id" ]] || continue
     st="$(status_of "$id")"; total=$(( total + 1 ))
@@ -252,15 +277,22 @@ cmd_status() {
   gate1="$(policy decision_gate pending)"
   nopen="$(dec_count open)"
   pr="$(cat "$STATE_DIR/pr/_final" 2>/dev/null)"
+  local rel="" u
+  for u in "$STATE_DIR"/pr/_release-*; do [[ -f "$u" ]] && rel="$rel
+          ② release M${u##*_release-} : ${c_b}$(cat "$u")${c_0}"; done
+  [[ -n "$pr" ]] && rel="$rel
+          ② release : ${c_b}$pr${c_0}"
   esc="$(cat "$STATE_DIR/escalation" 2>/dev/null)"
 
   echo
   if [[ "$gate1" == approved* ]]; then line="${c_ok}✔${c_0} ${gate1#approved }"
   else line="${c_warn}en attente${c_0} — $nopen décision(s) ouverte(s)"; fi
   echo "${c_b}PORTES${c_0}    ① décisions : $line"
-  if [[ -n "$pr" ]]; then echo "          ② revue finale : ${c_b}$pr${c_0}"
-  else echo "          ② revue finale : ${c_dim}PR ouvert automatiquement en fin de run${c_0}"; fi
-  echo "${c_b}QUEUE${c_0}     ${c_ok}$done faites${c_0} · ${c_err}$parked en échec${c_0} · ${c_warn}$owner owner (porte finale)${c_0} · $pending restantes   ${c_dim}($total au total)${c_0}"
+  if [[ -n "$rel" ]]; then echo "${rel#?}"
+  else echo "          ② releases : ${c_dim}un PR de release s'ouvre à chaque jalon vérifié${c_0}"; fi
+  n="$(ls "$STATE_DIR"/pr/ 2>/dev/null | grep -vc '^_' || true)"
+  (( n > 0 )) && echo "${c_b}PR${c_0}        $n PR de ticket ouverts par la boucle ${c_dim}(relus par l'agent relecteur, fusionnés dans $(current_branch))${c_0}"
+  echo "${c_b}QUEUE${c_0}     ${c_ok}$done faites${c_0} · ${c_err}$parked en échec${c_0} · ${c_warn}$owner owner (à toi, après la release)${c_0} · $pending restantes   ${c_dim}($total au total)${c_0}"
   while IFS="$TAB" read -r w tot dn ac bl ver; do
     [[ -z "$w" ]] && continue
     if (( ver )); then waves="$waves ${c_ok}$w ✔${c_0} ·"
@@ -276,7 +308,6 @@ cmd_status() {
     echo "   ${c_dim}attendu : $KNOWN_STATES — agent run ignore tout le reste${c_0}"
     echo "   ${c_dim}corrige :  echo done > $STATE_DIR/state/<id>${c_0}"
   fi
-  [[ -f "$STATE_DIR/cost_usd" ]] && echo "${c_b}COÛT${c_0}      \$$(cat "$STATE_DIR/cost_usd")"
 
   if [[ -n "$(runner_pid)" ]]; then
     echo "${c_b}EN COURS${c_0}  ${c_ok}●${c_0} ${nrun} agent(s) :${running:- démarrage...}${ready:+ · $ready à intégrer}"
@@ -309,12 +340,12 @@ cmd_status() {
     done
     acted=1
   fi
-  if [[ -n "$pr" ]]; then
-    echo "  ${c_ok}②${c_0}  Porte 2 : relis et merge ${c_b}$pr${c_0}"
-    (( owner > 0 )) && echo "      ${c_dim}puis les $owner tâche(s) owner listées dans le PR (deploys, suppressions…), et agent done <id>${c_0}"
+  if [[ -n "$rel" ]]; then
+    echo "  ${c_ok}②${c_0}  Releases à relire et fusionner quand tu veux (la boucle n'attend pas) :$(printf '%s' "$rel" | sed 's/② //')"
+    (( owner > 0 )) && echo "      ${c_dim}puis les $owner tâche(s) owner listées dans les PR (deploys, suppressions…), et agent done <id>${c_0}"
     acted=1
   elif (( pending == 0 && parked == 0 && nrun == 0 && ready == 0 )) && [[ "$gate1" == approved* ]]; then
-    echo "  ${c_ok}②${c_0}  Tout l'automatisable est fait → ${c_b}agent finish${c_0} (ouvre le PR final)"
+    echo "  ${c_ok}②${c_0}  Tout l'automatisable est fait → ${c_b}agent finish${c_0} (ouvre le PR de release)"
     acted=1
   elif (( pending > 0 )) && [[ -z "$(runner_pid)" && "$gate1" == approved* && -z "$esc" ]]; then
     echo "  ${c_ok}▶${c_0}  $pending tâche(s) restantes → ${c_b}agent run${c_0}"
@@ -325,12 +356,13 @@ cmd_status() {
 }
 
 # ------------------------------------------------------------ porte 2 ---
+# Secours : la boucle ouvre elle-même un PR de release à chaque jalon vérifié.
 cmd_finish() {
   need_queue
   [[ -n "$(runner_pid)" ]] && { echo "${c_err}Le run tourne encore — il ouvrira le PR final lui-même (agent status).${c_0}"; exit 1; }
   local branch trunk fails=0 step cmd steps="" status_line body url left
   branch="$(current_branch)"; trunk="$(trunk_branch)"
-  echo "${c_b}Porte 2 — vérification avant revue finale${c_0}"
+  echo "${c_b}Release à la main — vérification avant PR vers le tronc${c_0}"
   echo
   echo "Branche : ${c_b}$branch${c_0} → $trunk"
   echo "Commits : $(git rev-list --count "$trunk".."$branch" 2>/dev/null || echo '?')"
@@ -372,7 +404,7 @@ cmd_finish() {
   final_pr_body "$status_line" > "$body"
 
   pr_platform_init
-  if [[ "$(setting PR_MODE pr_mode stacked)" == off || "$_PR_PLATFORM" == none ]]; then
+  if [[ "$(pr_mode)" == off || "$_PR_PLATFORM" == none ]]; then
     echo "${c_b}PR automatique indisponible${c_0} ${c_dim}(pr_mode=off, ou pas de gh/glab authentifié pour '$PUSH_REMOTE')${c_0}"
     echo "  Corps du PR prêt : ${c_b}$body${c_0}"
     echo "  Relis :  git log --oneline $trunk..$branch   /   git diff $trunk...$branch"
@@ -380,10 +412,10 @@ cmd_finish() {
     return 0
   fi
   if ! push_branch "$branch"; then echo "${c_err}✘ push de $branch impossible${c_0}"; exit 1; fi
-  url="$(pr_open "$trunk" "$branch" "[agent] $branch — $(state_table | awk -F'\t' '$3 == "done"' | wc -l | tr -d ' ') tâche(s) à revoir (porte 2)" "$body")"
+  url="$(pr_open "$trunk" "$branch" "Release $(plan_name) — $branch ($(state_table | awk -F'\t' '$3 == "done"' | wc -l | tr -d ' ') ticket(s))" "$body")"
   [[ -z "$url" ]] && { echo "${c_err}✘ PR non ouvert (gh/glab) — corps prêt dans $body${c_0}"; exit 1; }
   echo "$url" > "$STATE_DIR/pr/_final"
-  echo "${c_ok}◉ Porte 2 ouverte :${c_0} ${c_b}$url${c_0}"
+  echo "${c_ok}◉ Release ouverte :${c_0} ${c_b}$url${c_0}"
   if is_on "$(setting AUTO_MERGE auto_merge off)"; then
     if pr_automerge "$url"; then echo "  auto-merge armé : fusion dès que la revue requise et les checks sont verts"
     else echo "  ${c_warn}auto-merge non armé (protection de branche / plateforme)${c_0}"; fi
@@ -392,6 +424,8 @@ cmd_finish() {
 }
 
 case "${1:-status}" in
+  plan) shift; cmd_plan "$@" ;;
+  sync) cmd_sync ;;
   run) shift; cmd_run "$@" ;;
   status|"") cmd_status ;;
   approve) shift; cmd_approve "$@" ;;
@@ -402,5 +436,6 @@ case "${1:-status}" in
   review) shift; cmd_review "$@" ;;
   done) shift; cmd_done "$@" ;;
   finish) cmd_finish ;;
-  *) echo "agent approve | run | status | finish | preflight | decisions | logs [id] | retry <id> | review <id> | done <id>"; exit 1 ;;
+  -h|--help|help) sed -n '2,20p' "$_self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "agent plan <doc|idée> | approve | run | status | finish | sync | preflight | decisions | logs [id] | retry <id> | review <id> | done <id>"; exit 1 ;;
 esac

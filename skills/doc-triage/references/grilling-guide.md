@@ -8,7 +8,7 @@ NOT in the document. What changed is how. A live interrogation spends the
 owner's attention on questions the repo could have answered, and trickles the
 real decisions out one message at a time. Instead: **you** resolve everything
 the evidence resolves, and the owner answers what is left **once, in a batch**.
-Whatever they leave open runs parametrically and comes back at the final PR.
+Whatever they leave open runs parametrically and comes back in the release PRs.
 
 ## Step 1 — Resolve from evidence
 
@@ -101,7 +101,7 @@ One message, three parts:
 3. **How to answer** — "reply inline (`D-01: per-line`), say *defaults are
    fine*, or edit `.agent/DECISIONS.md` directly. Anything you leave open
    becomes *deferred* at `agent approve`: implemented with the recommended
-   default, marked indicative, and listed in the final PR."
+   default, marked indicative, and listed in the release PRs."
 
 Then wait. One reply is the norm. If the reply opens a genuinely new decision,
 add it and ask once more, in one follow-up batch — never a third time.
@@ -139,7 +139,7 @@ later ones.
 7. **Business rules** — every computed number, every limit, every "who may".
    Rows by default.
 8. **Vocabulary** — project terms an agent could misread → `CONTEXT.md`.
-9. **Budget and blast tolerance** — acceptable worst case overnight; sets
+9. **Blast tolerance** — acceptable worst case overnight; sets
    which tasks get `sensitive:` and how many skeptics. Ask only if the
    document's stakes are unclear.
 
