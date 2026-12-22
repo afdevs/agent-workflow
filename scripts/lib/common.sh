@@ -165,11 +165,88 @@ ready_tasks() { # "id<TAB>file", chemin critique d'abord
 }
 
 # ------------------------------------------------- registre des décisions ---
-# .agent/DECISIONS.md : tableau(x) markdown. L'en-tête (une colonne « id ») nomme
-# les colonnes, dans n'importe quel ordre. Sortie TSV :
-#   id status default answer question options impact
+# .agent/DECISIONS.md : une section par décision — fait pour être rempli à la main.
+#
+#   ## D-01 — La question ?
+#
+#   - a) première option
+#   - b) seconde option
+#
+#   Recommended: a — pourquoi
+#   Impact: ce que ça change
+#
+#   Answer:
+#   Status: open
+#
+# Le propriétaire n'écrit qu'après « Answer: » (une lettre, du texte, « ok » =
+# l'option recommandée, « later » = différer). Le statut se DÉDUIT : une réponse
+# écrite vaut answered, quel que soit le Status: (les outils le réécrivent).
+# L'ancien format en tableau (| id | question | … |) se lit toujours et se
+# convertit (dec_convert) dès qu'un outil écrit dans le registre.
+# Sortie TSV :  id status default answer question options impact
 dec_table() {
   [[ -f "$DECISIONS" ]] || return 0
+  { dec_table_blocks; dec_table_rows; } | awk -F'\t' '!seen[$1]++'
+}
+dec_table_blocks() {
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function bare(s) { gsub(/\*\*/, "", s); sub(/^[ \t]*[-*>][ \t]+/, "", s); return s }
+    function fkey(s,   x) {
+      x = tolower(bare(s))
+      if (x ~ /^(answer|réponse|reponse)[ \t]*:/) return "answer"
+      if (x ~ /^(status|statut)[ \t]*:/) return "status"
+      if (x ~ /^(recommended|recommandé|recommande|recommandée|default|défaut|defaut)[ \t]*:/) return "default"
+      if (x ~ /^impact[ \t]*:/) return "impact"
+      if (x ~ /^options?[ \t]*:/) return "options"
+      return ""
+    }
+    function fval(s) { s = bare(s); sub(/^[^:]*:/, "", s); return trim(s) }
+    function flush(   a, la, st) {
+      if (id == "") return
+      a = trim(ans); la = tolower(a); st = tolower(trim(status))
+      acc = (la ~ /^(ok|okay|yes|oui|default|défaut|defaut|recommended|recommandé|recommande|accept|accepted|accepté)\.?$/)
+      dfr = (la ~ /^(later|defer|deferred|skip|plus tard|différer|differer|différée|differee)\.?$/)
+      if (acc || dfr) a = ""
+      if (a != "" || acc) st = "answered"
+      else if (dfr) st = "deferred"
+      else if (st == "") st = "open"
+      gsub(/\t/, " ", q); gsub(/\t/, " ", a)
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, st, trim(def), a, trim(q), opts, trim(imp)
+      id = ""
+    }
+    { sub(/\r$/, "") }
+    /^#+[ \t]+/ {
+      flush(); h = $0; sub(/^#+[ \t]+/, "", h)
+      if (match(h, /^[A-Za-z]+-[A-Za-z0-9._-]+/)) {
+        id = substr(h, 1, RLENGTH); q = substr(h, RLENGTH + 1)
+        sub(/^[ \t]*(—|–|-|·|:)?[ \t]*/, "", q)
+        status = ""; ans = ""; def = ""; imp = ""; opts = ""; field = ""
+      }
+      next
+    }
+    id == "" { next }
+    {
+      k = fkey($0)
+      if (k != "") {
+        field = k; v = fval($0)
+        if (k == "answer") ans = v; else if (k == "status") status = v
+        else if (k == "default") def = v; else if (k == "impact") imp = v
+        else if (k == "options" && v != "") opts = v
+        next
+      }
+      if ($0 ~ /^[ \t]*$/) { if (field == "answer") field = "answer-done"; next }
+      if ((field == "" || field == "options") && $0 ~ /^[ \t]*[-*][ \t]+/) {
+        o = bare($0); opts = (opts == "" ? trim(o) : opts " / " trim(o)); next
+      }
+      if (field == "answer") { ans = ans " " trim($0); next }
+      if (field == "default") { def = def " " trim($0); next }
+      if (field == "impact") { imp = imp " " trim($0); next }
+      if (field == "") { q = q " " trim($0) }
+    }
+    END { flush() }' "$DECISIONS"
+}
+dec_table_rows() { # ancien format : tableau(x) markdown, colonnes nommées par l'en-tête
   awk -F'|' '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     function get(k) { return (k in col) ? cell[col[k]] : "" }
@@ -192,7 +269,14 @@ dec_table() {
           else if (h ~ /impact/) col["impact"] = i
         }
         if ("id" in col) hdr = 1
-        next
+        else if (cell[1] ~ /^[A-Za-z]+-[A-Za-z0-9._-]+$/ && nc >= 6) {
+          # ligne sans en-tête (un agent qui ajoute « | D-xx | … » par habitude) :
+          # ordre du modèle historique
+          col["id"] = 1; col["question"] = 2; col["options"] = 3; col["default"] = 4
+          col["impact"] = 5; col["status"] = 6; col["answer"] = 7
+        }
+        else next
+        if (hdr) next
       }
       if (cell[1] ~ /^:?-+:?$/) next
       id = get("id"); if (id == "") next
@@ -201,6 +285,105 @@ dec_table() {
 }
 dec_row() { dec_table | awk -F'\t' -v id="$1" '$1 == id { print; exit }'; }
 dec_count() { dec_table | awk -F'\t' -v s="$1" '$2 == s { n++ } END { print n + 0 }'; }
+
+# « b » ou « b, sauf … » → le texte de l'option b, suivi des précisions.
+dec_answer_text() { # dec_answer_text <réponse> <options>
+  local a="$1" o="$2" letter rest opt
+  if [[ "$a" =~ ^([A-Za-z])(\)|\.)?([[:space:],;:—-].*)?$ ]]; then
+    letter="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[3]}"
+    opt="$(printf '%s\n' "$o" | awk -v L="$letter" '{ n = split($0, p, / \/ /)
+      for (i = 1; i <= n; i++) { s = p[i]; sub(/^[ \t]+/, "", s)
+        if (tolower(substr(s, 1, 1)) == tolower(L) && substr(s, 2, 1) ~ /[).:]/) { print s; exit } } }')"
+    [[ -n "$opt" ]] && { printf '%s%s\n' "$opt" "${rest:+ —${rest#[,;:]}}"; return; }
+  fi
+  printf '%s\n' "$a"
+}
+
+dec_block() { # dec_block <id> <question> <options> <défaut> <impact> <statut> [réponse] → une section
+  local o
+  printf '\n## %s — %s\n\n' "$1" "$2"
+  if [[ -n "$3" && "$3" != "?" ]]; then
+    printf '%s\n' "$3" | awk '{ n = split($0, p, / \/ /); for (i = 1; i <= n; i++) { s = p[i]; gsub(/^[ \t]+|[ \t]+$/, "", s); if (s != "") print "- " s } }'
+    printf '\n'
+  fi
+  printf 'Recommended: %s\n' "${4:-?}"
+  [[ -n "$5" ]] && printf 'Impact: %s\n' "$5"
+  printf '\nAnswer: %s\n' "${7:-}"
+  printf 'Status: %s\n' "${6:-open}"
+}
+
+dec_is_table() { [[ -f "$DECISIONS" && -n "$(dec_table_rows | head -n 1)" ]]; }
+
+# Lignes de tableau → sections. Fichier tout en tableau (ancien format) : réécrit
+# (préambule du modèle + une section par ligne). Fichier déjà en sections avec
+# quelques lignes égarées : les sections restent telles quelles (notes comprises),
+# les lignes deviennent des sections ajoutées à la fin.
+dec_convert() {
+  dec_is_table || return 0
+  local tmp="$DECISIONS.tmp" id st def ans q opts imp have
+  have="$(dec_table_blocks | cut -f1)"
+  { if [[ -z "$have" ]]; then
+      if [[ -f "$TEMPLATES_DIR/DECISIONS.md" ]]; then cat "$TEMPLATES_DIR/DECISIONS.md"; else printf '# Decisions\n'; fi
+    else
+      grep -v '^[[:space:]]*|' "$DECISIONS" | awk 'NF { for (; blank > 0; blank--) print ""; print; next } { blank++ }'
+    fi
+    while IFS="$US" read -r id st def ans q opts imp; do
+      printf '%s\n' "$have" | grep -qxF -- "$id" && continue
+      dec_block "$id" "$q" "$opts" "$def" "$imp" "${st:-open}" "$ans"
+    done < <(dec_table_rows | as_us)
+  } > "$tmp" && mv -f "$tmp" "$DECISIONS"
+}
+
+dec_init() { # le registre existe, au nouveau format
+  [[ -f "$DECISIONS" ]] || { mkdir -p "$(dirname "$DECISIONS")"
+    if [[ -f "$TEMPLATES_DIR/DECISIONS.md" ]]; then cp "$TEMPLATES_DIR/DECISIONS.md" "$DECISIONS"; else printf '# Decisions\n' > "$DECISIONS"; fi; }
+  dec_convert
+}
+
+dec_append() { # dec_append <id> <question> <options> <défaut> <impact> <statut> — une section en fin de registre
+  dec_init
+  dec_block "$1" "$2" "$3" "$4" "$5" "$6" >> "$DECISIONS"
+}
+
+# Réécrit le Status: (et, si DEC_SET_ANSWER=1, l'Answer:) d'une décision, en place.
+# Réponse passée par l'environnement : aucun échappement awk à craindre.
+dec_set() { # dec_set <id> <statut> [réponse]
+  dec_init
+  local seta=0; (( $# >= 3 )) && seta=1
+  DEC_ANSWER="${3:-}" awk -v id="$1" -v st="$2" -v seta="$seta" '
+    function bare(s) { gsub(/\*\*/, "", s); sub(/^[ \t]*[-*>][ \t]+/, "", s); return tolower(s) }
+    function fkey(s,   x) { x = bare(s)
+      if (x ~ /^(answer|réponse|reponse)[ \t]*:/) return "answer"
+      if (x ~ /^(status|statut)[ \t]*:/) return "status"
+      if (x ~ /^(recommended|recommandé|recommande|recommandée|default|défaut|defaut|impact|options?)[ \t]*:/) return "other"
+      return "" }
+    function close_block() {
+      if (inb) { if (seta && !dida) print "Answer: " ENVIRON["DEC_ANSWER"]; if (!didst) print "Status: " st }
+      inb = 0 }
+    { sub(/\r$/, "") }
+    /^#+[ \t]+/ {
+      close_block(); h = $0; sub(/^#+[ \t]+/, "", h)
+      inb = (match(h, /^[A-Za-z]+-[A-Za-z0-9._-]+/) && substr(h, 1, RLENGTH) == id)
+      didst = 0; dida = 0; skip = 0; print; next }
+    inb {
+      k = fkey($0)
+      if (skip) { if ($0 ~ /^[ \t]*$/ || k != "") skip = 0; else next }
+      if (k == "status") { print "Status: " st; didst = 1; next }
+      if (k == "answer" && seta) { print "Answer: " ENVIRON["DEC_ANSWER"]; dida = 1; skip = 1; next }
+    }
+    { print }
+    END { close_block() }' "$DECISIONS" > "$DECISIONS.tmp" && mv -f "$DECISIONS.tmp" "$DECISIONS"
+}
+
+# Porte 1 : chaque décision prend un statut écrit — réponse écrite → answered,
+# rien → deferred (défaut appliqué, sorties indicatives).
+dec_close_open() {
+  dec_init
+  local id st _
+  while IFS="$US" read -r id st _; do
+    case "$st" in open) dec_set "$id" deferred ;; answered|deferred) dec_set "$id" "$st" ;; esac
+  done < <(dec_table | as_us)
+}
 
 # Le bloc « décisions » d'une tâche, tel que l'agent le lit dans son prompt.
 # Une décision répondue lie ; une non répondue s'implémente PARAMÉTRIQUEMENT.
@@ -218,7 +401,8 @@ decisions_block() { # decisions_block <task-file> → texte ; INDICATIVE_IDS = i
     IFS="$US" read -r _ st def ans q opts _ <<<"$(printf '%s' "$row" | as_us)"
     if [[ "$st" == "answered" ]]; then
       echo "- $d ANSWERED — ${q}"
-      echo "    Binding answer: ${ans:-$def (recommended default, accepted)}"
+      if [[ -n "$ans" ]]; then echo "    Binding answer: $(dec_answer_text "$ans" "$opts")"
+      else echo "    Binding answer: $def (recommended default, accepted)"; fi
     else
       echo "- $d UNANSWERED (${st:-open}) — ${q}"
       echo "    Options: ${opts:-?} | Recommended default: ${def:-none given}"

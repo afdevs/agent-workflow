@@ -12,7 +12,7 @@
 #   agent sync         republier sur GitHub ce qui manque (jalons, épopées, tickets)
 #
 #   agent preflight    tout vérifier sans rien lancer
-#   agent decisions    le registre des décisions
+#   agent decisions [--ask]  le registre des décisions (--ask : y répondre une par une)
 #   agent logs [id]    voir un agent travailler en direct
 #   agent retry <id>   relancer une tâche parquée (après l'avoir corrigée)
 #   agent review <id>  (secours) faire une tâche soi-même, sous supervision
@@ -75,19 +75,6 @@ cmd_run() {
 cmd_preflight() { need_queue; preflight; exit $?; }
 
 # ------------------------------------------------------------ porte 1 ---
-decisions_defer_open() { # open → deferred, en place
-  # Même lecture des colonnes que dec_table (pipe final facultatif, en-tête = la
-  # ligne qui a une colonne id) : sinon approve laisse des « open » que le
-  # préflight voit encore.
-  awk -F'|' 'BEGIN { OFS = "|" }
-    { sub(/\r$/, "") }
-    !/^[ \t]*\|/ { hdr = 0; sc = 0; print; next }
-    !hdr { sc = 0; isid = 0
-           for (i = 2; i <= NF; i++) { h = tolower($i); gsub(/[ \t]/, "", h); if (h == "id") isid = 1; else if (h ~ /status|statut/) sc = i }
-           if (isid) hdr = 1; print; next }
-    sc { c = $sc; gsub(/[ \t]/, "", c); if (tolower(c) == "open") $sc = " deferred " }
-    { print }' "$DECISIONS" > "$DECISIONS.tmp" && mv -f "$DECISIONS.tmp" "$DECISIONS"
-}
 gates_stamp() { # gates_stamp <valeur> — réécrit decision_gate: dans le front-matter
   awk -v v="$1" 'NR == 1 && /^---$/ { fm = 1; print; next }
     fm && /^---$/ { fm = 0; print; next }
@@ -104,10 +91,8 @@ cmd_approve() {
     cp "$TEMPLATES_DIR/GATES.md" "$GATES"
     echo "${c_warn}créé $GATES depuis le modèle${c_0} — renseigne integration_build / integration_test / integration_smoke"
   fi
-  if [[ ! -f "$DECISIONS" ]]; then
-    cp "$TEMPLATES_DIR/DECISIONS.md" "$DECISIONS"
-    echo "${c_dim}créé $DECISIONS (vide : le triage n'a consigné aucune décision)${c_0}"
-  fi
+  [[ -f "$DECISIONS" ]] || echo "${c_dim}créé $DECISIONS (vide : le triage n'a consigné aucune décision)${c_0}"
+  dec_init
   open="$(dec_count open)"; answered="$(dec_count answered)"; deferred="$(dec_count deferred)"
 
   echo
@@ -116,6 +101,7 @@ cmd_approve() {
   echo "  Décisions: $answered répondue(s) · $deferred différée(s) · ${c_b}$open ouverte(s)${c_0}"
   if (( open > 0 )); then
     dec_table | awk -F'\t' '$2 == "open" { printf "    %s  %s\n         → défaut : %s\n", $1, $5, $3 }'
+    echo "  ${c_dim}(agent decisions --ask pour y répondre une par une)${c_0}"
   fi
   echo
   PF_MODE=approve preflight || { echo; echo "Corrige les ✘ ci-dessus avant d'approuver."; exit 1; }
@@ -132,7 +118,7 @@ cmd_approve() {
       echo "Sans TTY : relance avec  agent approve --yes"; exit 1
     fi
   fi
-  (( open > 0 )) && decisions_defer_open
+  dec_close_open
   who="$(git config user.name 2>/dev/null || echo "$USER")"
   gates_stamp "approved $(date +%F) by $who ($answered answered, $(dec_count deferred) deferred)"
   echo "${c_ok}✔ Porte 1 franchie.${c_0} $(policy decision_gate)"
@@ -145,14 +131,55 @@ cmd_approve() {
 
 cmd_decisions() {
   [[ -f "$DECISIONS" ]] || { echo "Pas de $DECISIONS — le triage n'a consigné aucune décision."; exit 0; }
+  if dec_is_table; then dec_convert; echo "${c_dim}$DECISIONS converti au format « une section par décision » (réponses conservées)${c_0}"; fi
+  [[ "${1:-}" == --ask || "${1:-}" == -a ]] && { decisions_ask; return; }
+  local id st def ans q opts imp
   echo "${c_b}DÉCISIONS${c_0} — $DECISIONS   ($(dec_count answered) répondues · $(dec_count deferred) différées · $(dec_count open) ouvertes)"
-  dec_table | awk -F'\t' -v ok="$c_ok" -v w="$c_warn" -v e="$c_err" -v z="$c_0" '{
-    if ($2 == "answered")      printf "  %s%-10s%s %s %s\n             → %s\n", ok, $1, z, "✔", $5, ($4 != "" ? $4 : $3 " (défaut accepté)")
-    else if ($2 == "deferred") printf "  %s%-10s%s %s %s\n             → défaut %s (indicatif)\n", w, $1, z, "…", $5, $3
-    else                        printf "  %s%-10s%s %s %s\n             → défaut proposé : %s\n", e, $1, z, "?", $5, $3
-  }'
-  (( $(dec_count open) > 0 )) && echo "Réponds dans le fichier (status answered + answer, ou deferred), puis : ${c_b}agent approve${c_0}"
+  while IFS="$US" read -r id st def ans q opts imp; do
+    case "$st" in
+      answered) printf '  %s%-10s%s ✔ %s\n             → %s\n' "$c_ok" "$id" "$c_0" "$q" "$( [[ -n "$ans" ]] && dec_answer_text "$ans" "$opts" || echo "$def (recommandé, accepté)")" ;;
+      deferred) printf '  %s%-10s%s … %s\n             → plus tard ; en attendant : %s (indicatif)\n' "$c_warn" "$id" "$c_0" "$q" "$def" ;;
+      *)        printf '  %s%-10s%s ? %s\n             → recommandé : %s\n' "$c_err" "$id" "$c_0" "$q" "$def" ;;
+    esac
+  done < <(dec_table | as_us)
+  if (( $(dec_count open) > 0 )); then
+    echo
+    echo "Réponds : ${c_b}agent decisions --ask${c_0} (une par une, ici)  ou  écris après « Answer: » dans $DECISIONS"
+    echo "Puis : ${c_b}agent approve${c_0} (ce qui reste sans réponse est différé, avec l'option recommandée)"
+  fi
   return 0
+}
+
+# Une question à la fois, dans le terminal ; chaque réponse s'écrit aussitôt.
+decisions_ask() {
+  [[ -r /dev/tty ]] || { echo "Pas de terminal : réponds dans $DECISIONS (après « Answer: »)."; return 1; }
+  local ids id st def ans q opts imp n=0 total rep
+  ids="$(dec_table | awk -F'\t' '$2 == "open" { print $1 }')"
+  total="$(printf '%s\n' "$ids" | grep -c .)"
+  (( total > 0 )) || { echo "${c_ok}Aucune décision ouverte.${c_0}  → ${c_b}agent approve${c_0}"; return 0; }
+  echo "${c_b}$total décision(s) à trancher.${c_0}  Entrée = option recommandée · une lettre ou du texte = ta réponse"
+  echo "${c_dim}l = plus tard (option recommandée, marquée provisoire) · p = passer · q = quitter (tout est déjà enregistré)${c_0}"
+  for id in $ids; do
+    IFS="$US" read -r _ st def ans q opts imp <<<"$(dec_row "$id" | as_us)"
+    n=$(( n + 1 ))
+    echo
+    echo "${c_b}[$n/$total] $id — $q${c_0}"
+    [[ -n "$opts" ]] && printf '%s\n' "$opts" | awk '{ n = split($0, p, / \/ /); for (i = 1; i <= n; i++) { s = p[i]; gsub(/^[ \t]+|[ \t]+$/, "", s); print "   " s } }'
+    echo "   ${c_ok}recommandé :${c_0} $def"
+    [[ -n "$imp" ]] && echo "   ${c_dim}impact : $imp${c_0}"
+    printf '> '
+    IFS= read -r rep </dev/tty || break
+    rep="$(printf '%s' "$rep" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    case "$rep" in
+      q|Q) echo "Arrêt — les réponses données sont enregistrées."; break ;;
+      p|P) echo "${c_dim}  passée (reste ouverte)${c_0}" ;;
+      l|L|later) dec_set "$id" deferred; echo "${c_warn}  → plus tard${c_0}" ;;
+      "") dec_set "$id" answered ok; echo "${c_ok}  → recommandé${c_0}" ;;
+      *) dec_set "$id" answered "$rep"; echo "${c_ok}  → $(dec_answer_text "$rep" "$opts")${c_0}" ;;
+    esac
+  done
+  echo
+  echo "$(dec_count answered) répondue(s) · $(dec_count deferred) plus tard · $(dec_count open) ouverte(s)   → ${c_b}agent approve${c_0}"
 }
 
 # ------------------------------------------------------------- suivi ---
@@ -329,7 +356,7 @@ cmd_status() {
   echo "${c_b}À FAIRE MAINTENANT${c_0}"
   local acted=0 sf pid
   if [[ "$gate1" != approved* || "$nopen" -gt 0 ]]; then
-    echo "  ${c_warn}①${c_0}  Porte 1 : réponds en une fois dans ${c_b}$DECISIONS${c_0} (agent decisions), relis ${c_b}$PLAN_SUMMARY${c_0}, puis ${c_b}agent approve${c_0}"
+    echo "  ${c_warn}①${c_0}  Porte 1 : réponds en une fois dans ${c_b}$DECISIONS${c_0} (agent decisions --ask), relis ${c_b}$PLAN_SUMMARY${c_0}, puis ${c_b}agent approve${c_0}"
     acted=1
   fi
   if [[ -n "$esc" && -z "$(runner_pid)" ]]; then
@@ -437,7 +464,7 @@ case "${1:-status}" in
   run) shift; cmd_run "$@" ;;
   status|"") cmd_status ;;
   approve) shift; cmd_approve "$@" ;;
-  decisions) cmd_decisions ;;
+  decisions) shift; cmd_decisions "$@" ;;
   preflight) cmd_preflight ;;
   logs) shift; cmd_logs "$@" ;;
   retry) shift; cmd_retry "$@" ;;

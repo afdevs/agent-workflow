@@ -111,19 +111,21 @@ anything. The essentials:
    wrong costs more than a parameter change. Business rules (pricing, tax,
    rounding, eligibility, limits, retention, permissions, legal wording) are
    decisions by default — never infer them from "what's usual".
-3. **Write each decision as a row** of `.agent/DECISIONS.md` (template:
-   `assets/DECISIONS.md`): `id | question | options | default | impact |
-   status | answer`, status `open`. Every row carries a recommended default
-   and the reason for it — a guess to correct beats a blank to fill.
+3. **Write each decision as a section** of `.agent/DECISIONS.md` (template:
+   `assets/DECISIONS.md`, format in `references/task-format.md`): heading
+   `## D-NN — question`, options as `- a) …` bullets, `Recommended:`,
+   `Impact:`, an empty `Answer:`, `Status: open`. Every decision carries a
+   recommended option and the reason for it — a guess to correct beats a
+   blank to fill.
 4. **Put the whole batch to the user in ONE message**: the setup choices
-   (queue mode, see Phase 3; integration branch), then the decision rows,
+   (queue mode, see Phase 3; integration branch), then the decisions,
    ordered by impact, each answerable in one line. Tell them they can answer
-   inline, accept all defaults, edit the file, or leave rows open — open rows
+   inline, accept all defaults, edit the file, or leave decisions open — open ones
    become `deferred` at `agent approve`, and the loop implements them
    parametrically with the recommended default, marked indicative, to be
    settled when the owner reviews the release PRs.
-5. **Apply the answers, once.** Record them in the ledger (`answered` +
-   `answer`), restate each in one line, never re-ask. Structural answers
+5. **Apply the answers, once.** Record them in the ledger (the answer after
+   `Answer:`, `Status: answered`), restate each in one line, never re-ask. Structural answers
    (scope, splits, ordering, a risk relaxation) shape the emission;
    rule-level answers are read by the loop at run time, so a row the user
    leaves open costs nothing now.
@@ -182,7 +184,7 @@ Emit, in this order:
    tasks that will run it indicatively. This is what the human reads at gate 1:
    optimize it for a fast, high-confidence review.
 
-Finish by telling the user what gate 1 consists of: answer any open rows in
+Finish by telling the user what gate 1 consists of: answer any open decisions in
 `.agent/DECISIONS.md` (or leave them to be deferred), read
 `.agent/PLAN-SUMMARY.md`, then `agent approve` and `agent run`.
 
@@ -199,7 +201,7 @@ the owner answers the ledger at gate 1, which comes right after you**:
   sources (`- prototype: <path>`, `- document: <path>`) and their words. A
   **prototype** (interactive HTML, fake data) is the reference for screens:
   every ticket that builds or changes a screen gets `ref: <its page>` and a
-  `verify:`; logic its scripts fake is a rule → a ledger row, its data is never
+  `verify:`; logic its scripts fake is a rule → a ledger entry, its data is never
   a requirement. A **document** (roadmap, spec) is adopted, not rewritten. In a
   **greenfield** project M1 opens with the walking skeleton (scaffold + the
   quality-gate commands + one path through every layer), and the gate of each
@@ -216,7 +218,7 @@ the owner answers the ledger at gate 1, which comes right after you**:
   criteria, and any contradiction between PRD, ADRs and repo in
   PLAN-SUMMARY.md § Doc drift.
 - Phase 2 without the human: resolve what the evidence resolves; a remaining
-  genuine decision becomes a ledger row with status **`open`** (gate 1 is
+  genuine decision becomes a ledger entry with status **`open`** (gate 1 is
   next) and a recommended default — never a duplicate of a row the team
   already wrote.
 - Phase 3, always as local files: wave 1 (M1) tickets with `epic:` and
@@ -251,9 +253,9 @@ green, in its own worktree, with no human attached. The prompt says
 - Phase 1 against the repository **as it is now**: the previous wave changed
   it. Recon outputs (`docs/plans/…`) from the previous wave are inputs.
 - Phase 2 without the human: resolve what the evidence resolves; every
-  remaining decision becomes a ledger row with status **`deferred`** and a
+  remaining decision becomes a ledger entry with status **`deferred`** and a
   recommended default (ids `D-w<N>-<k>`), and the tasks that depend on it
-  list it in `decisions:`. Never leave a row `open` — the runner rejects the
+  list it in `decisions:`. Never leave a decision `open` — the runner rejects the
   queue if you do. Answered rows bind you.
 - Phase 3 for that wave only: tasks with `wave: <N>` and ids unique across the
   whole queue, always as local files in `.agent/queue/` (the runner publishes
@@ -281,7 +283,7 @@ If the document references something that doesn't exist, record it in
 .agent/PLAN-SUMMARY.md; never invent it.
 
 **Never guess a business rule.** A rule the owner has not answered is a
-ledger row, and the task implements it parametrically (one named parameter
+ledger entry, and the task implements it parametrically (one named parameter
 defaulting to the recommended default, every dependent site marked
 `INDICATIVE(<id>)`). A plausible-looking invented rule is the worst artifact
 this workflow can produce: it passes every gate and ships.
