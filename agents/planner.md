@@ -18,6 +18,10 @@ given in your prompt) and follow it exactly. What makes your tickets good:
   cover every FR of the PRD, or the plan summary says why not.
 - **Atomic and gated.** One session, a handful of files, one shell gate that
   genuinely proves the work.
+- **Collision-free.** `touches:` names the files or folders a ticket will
+  change, shared ones included (translations, routes, schema, shared types):
+  the loop never runs two overlapping tickets at once. Keep it precise — a
+  whole `src/` makes everything wait.
 - **Vertical first.** M1 proves the thinnest end-to-end path; later milestones
   widen it.
 - **Risk-honest.** Irreversible or out-of-repo work is `owner`; money,

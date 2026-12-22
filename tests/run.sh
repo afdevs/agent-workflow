@@ -93,6 +93,28 @@ if [[ -f "$R/lib/guards.sh" ]]; then
 fi
 ok "each kind is found, public examples and allowed paths are not" '[[ "$(cat "$T/hits" 2>/dev/null)" == ".env,aws,gh,jwt1,jwt2,jwt3,pem,sp ace," ]]'
 
+echo "touches: scheduling"
+gr() { # gr <mode> <C and S rows, "|" separated> — four ready tasks, a..d, queue order
+  { for i in a b c d; do printf 'T\t%s\tauto\t1\t\t%s.md\n' $i $i; done; tr '|' '\n' <<<"$2" | tr '>' '\t'; } \
+    | awk -v mode="$1" -f "$R/lib/graph.awk" | sort -t "$(printf '\t')" -k1,1nr -k2,2n | if [[ "$1" == ready ]]; then cut -f3; else cat; fi | tr '\n\t' ' :'; }
+ok "without touches, everything runs" '[[ "$(gr ready "")" == "a b c d " ]]'
+ok "the same folder never runs twice at once" '[[ "$(gr ready "C>a>src/api/**|C>b>src/api/users.ts|C>c>src/web")" == "a c d " ]]'
+ok "a similar name is not the same folder" '[[ "$(gr ready "C>a>src/api|C>b>src/api2/x.ts")" == "a b c d " ]]'
+ok "brackets are literal, ./ and lists are read" '[[ "$(gr ready "C>a>app/[id]/page.tsx, ./m/fr.json|C>b>app/[slug]/page.tsx|C>c>m/fr.json")" == "a b d " ]]'
+ok "** alone overlaps every declared task" '[[ "$(gr ready "C>a>**|C>b>x|C>c>y")" == "a d " ]]'
+ok "a running task or one waiting to merge holds the next" '[[ "$(gr ready "C>a>x|C>b>x|S>a>ready")" == "c d " && "$(gr held "C>a>x|C>b>x|S>a>running")" == "b:a:x " ]]'
+ok "a finished or parked task holds nothing" '[[ "$(gr ready "C>a>x|C>b>x|S>a>done")" == "b c d " && "$(gr ready "C>a>x|C>b>x|S>a>blocked")" == "b c d " ]]'
+
+echo "agent findings"
+( mkdir -p "$T/fi/.agent/run/logs/t1" "$T/fi/.agent/run/state"; cd "$T/fi" && git init -q . && cd .agent/run && echo blocked > state/t1
+  printf 'OLD ROUND\nVERDICT: REFUTED\n' > logs/t1/skeptic1-r0.md; printf 'NEW ROUND\nVERDICT: NOT_REFUTED\n' > logs/t1/skeptic1-r1.md; printf 'QA\nVERIFY: FAIL\n' > logs/t1/verify-r1.md
+  touch -t 202601010000 logs/t1/skeptic1-r0.md; touch -t 202601010001 logs/t1/skeptic1-r1.md; touch -t 202601010002 logs/t1/verify-r1.md )
+fi_() { ( cd "$T/fi" && "$R/agent" findings "$@" 2>&1 ); }
+ok "lists tickets with their last verdict" 'has "t1 .*blocked .*QA, tour 1 : FAIL" fi_'
+ok "shows the last round only" 'has "NEW ROUND" fi_ t1 && has "tour 0 : REFUTED" fi_ t1 && ! has "OLD ROUND" fi_ t1'
+ok "--all shows every round" 'has "OLD ROUND" fi_ t1 --all'
+ok "an unknown ticket is an error" '! fi_ nope >/dev/null'
+
 # ---------------------------------------------------------------- whole runs ---
 TO=""; for t in timeout gtimeout; do command -v $t >/dev/null && TO="$t -k 5 90"; done
 mk() { # mk <name> <integration_test> <ids…> → repo on agent/develop, gate 1 passed, local bare remote
@@ -110,6 +132,8 @@ go() { ( cd "$T/$1/app" && STUB_LOG="$T/$1/stub.log" TICK=1 _CAFFEINATED=1 $TO /
 ( mk a true env key pusher login; go a ) &
 ( mk b false gates; go b ) &
 ( mk c true limiter good leaky; go c ) &
+( mk s true one two three; cd "$T/s/app" && for i in one two; do sed -i.bak 's/^gate:/touches: src\/shared.txt\'$'\n''gate:/' .agent/queue/01-$i.md; done
+  sed -i.bak 's/^gate:/touches: other.txt\'$'\n''gate:/' .agent/queue/01-three.md; rm -f .agent/queue/*.bak; git add -A; git commit -qm touches; go s ) &
 ( mk d true x; STUB_LOGGED_IN=false go d ) &
 wait
 rc() { cat "$T/$1/rc"; }; rem() { git -C "$T/$1/github.com/acme/app.git" "${@:2}"; }
@@ -131,5 +155,11 @@ ok "the other ticket lands" 'grep -q "good intégrée" "$T/c/out.log"'
 ok "a ticket that keeps its key is parked for that reason, unpushed" 'grep -q "PARKED leaky — secret" "$T/c/out.log" && ! has task/leaky rem c show-ref'
 echo "run d: Claude profile not logged in"
 ok "preflight refuses, no agent starts" '[[ $(rc d) == 1 ]] && ! grep -q DEV "$T/d/stub.log"'
+
+echo "run s: two tickets that touch the same file, one that does not"
+seq_s() { grep -nE '▶ (one|two|three) |✔ (one|two|three) intégrée' "$T/s/out.log" | sed -E 's/.*(▶|✔) ([a-z]+).*/\1\2/' | tr '\n' ' '; }
+ok "all three land" '[[ $(rc s) == 0 ]] && [[ $(grep -cE "(one|two|three) intégrée" "$T/s/out.log") -ge 3 ]]'
+ok "the second starts only after the first has merged" 'seq_s | grep "▶one.*✔one.*▶two" >/dev/null'
+ok "the unrelated one starts in parallel" 'seq_s | grep "▶three.*✔one" >/dev/null'
 
 echo; if (( FAILS )); then echo "$FAILS of $N FAILED"; exit 1; fi; echo "all $N passed"

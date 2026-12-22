@@ -158,8 +158,9 @@ Emit, in this order:
    `decisions` (ledger ids the task depends on), `verify` (a one-line
    end-to-end scenario for behavioral tasks), `sensitive` (money, security,
    data, privacy, legal…), `skeptics` (an explicit count), `epic` (its epic
-   id in `.agent/EPICS.md`) and `covers` (the requirement ids it satisfies,
-   when the source has ids such as FR-n). A wrong risk class
+   id in `.agent/EPICS.md`), `covers` (the requirement ids it satisfies,
+   when the source has ids such as FR-n) and `touches` (the files it will
+   change, so that two tickets editing the same file never run together). A wrong risk class
    is the single most dangerous mistake this skill can make; when unsure,
    classify stricter.
 2. **The smoke path.** If the repo has no command that exercises the slice end

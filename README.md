@@ -101,6 +101,7 @@ agent sync               # republier sur GitHub ce qui manque
 agent finish             # (secours) gate d'intégration + PR de release à la main
 agent preflight          # tout vérifier sans rien lancer
 agent logs [id]          # regarder un agent travailler en direct
+agent findings [id]      # lire ce que les relecteurs et la QA ont écrit (--all : tous les tours)
 agent retry <id>         # relancer un ticket parqué, après correction
 agent review <id>        # (secours) faire un ticket soi-même, sous supervision
 agent done <id>          # (secours) déclarer fait un ticket fait à la main
@@ -239,7 +240,9 @@ Le runner commite lui-même ce qu'il écrit dans `.agent/` (commits
 ## Ce qui se passe pour chaque ticket
 
 Jusqu'à `PARALLEL` à la fois (ordre topologique, chemin critique d'abord),
-chacun dans son worktree, sur `task/<id>` :
+chacun dans son worktree, sur `task/<id>`. Deux tickets dont les `touches:`
+(fichiers annoncés par le planificateur) se recoupent ne tournent jamais
+ensemble ; `agent status` dit qui attend qui. Sans `touches:`, rien ne change.
 
 1. **Développeur** — `claude -p`, contexte vierge, rôle `developer`, le ticket
    + ses décisions.
@@ -285,7 +288,7 @@ résolus à la main.
 | Je ne sais pas où j'en suis | `agent status` |
 | `agent plan` s'arrête sur une étape | Le rapport est dans `.agent/run/logs/plan/<étape>.md`. Corrige (ou complète le doc d'entrée), puis `agent plan` : il reprend à cette étape |
 | `agent run` refuse de démarrer | `agent preflight` : il dit quoi corriger (porte ① non franchie, cycle de dépendances, gate manquant…) |
-| Un ticket est parqué | Son PR reste ouvert en brouillon avec la raison, l'issue passe `status:parked`, le travail est aussi sur `parked/<id>`. Corrige la fiche, puis `agent retry <id>` |
+| Un ticket est parqué | Son PR reste ouvert en brouillon avec la raison, l'issue passe `status:parked`, le travail est aussi sur `parked/<id>`. `agent findings <id>` montre les constats. Corrige la fiche, puis `agent retry <id>` |
 | `⛔ slice-review` | Le jalon ne peut pas être vérifié (tickets parqués, gate d'intégration rouge, jalon suivant intriable sans toi). Détail dans `.agent/HUMAN-INBOX.md`. Corrige, puis `agent run` : la relance vaut réponse |
 | Je veux voir ce qu'il fait | Les PR sur GitHub, `agent logs` (un seul ticket en cours) ou `agent logs <id>` |
 | C'est long | Chaque ticket fini écrit `⏱ dev … · gate … · relecture … · QA … · total …` dans `agent logs` (et une ligne « Durées » dans son PR) : on voit où part le temps. Relecteurs en parallèle ; `PARALLEL` pour plus de tickets à la fois |

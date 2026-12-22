@@ -16,6 +16,7 @@ title: One line, verb-first
 risk: auto|review|owner
 wave: 1                   # the slice it belongs to (default 1)
 deps: p1-00, p1-01        # ids; empty if none
+touches: src/api/offers/**, messages/fr.json   # (optional) the files it will change
 gate: npm test && ./scripts/check-ratchet.sh
 decisions: D-01, D-04     # ledger entries this task depends on (optional)
 verify: POST /api/offers without billing address → 201, listed by GET /api/offers   # (optional)
@@ -39,6 +40,14 @@ Rules:
   `owner` task (owner work happens after gate 2; nothing may wait for it).
   Tasks whose deps are done run in parallel, each in its own git worktree,
   longest dependency chain first.
+- `touches` lists the paths the task is expected to change, comma-separated.
+  Two tasks whose paths overlap never run at the same time; without the field,
+  nothing holds a task back. Everything from the first `*`, `?` or `{` is
+  dropped back to its folder, so `src/*.ts` means all of `src`: name precise
+  files or folders. Think of the shared files parallel tasks collide on —
+  translations, route tables, schema, shared types. It only schedules: use
+  `deps` when one task needs the other's result, and it does not limit what the
+  developer may edit. No spaces inside a path.
 - `wave` groups tasks into slices. A wave starts when the previous one has
   passed its integration gate; deps may only point at the same or an earlier
   wave.
