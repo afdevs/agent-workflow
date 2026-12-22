@@ -1,6 +1,6 @@
 ---
 name: doc-triage
-description: Transform any planning document (roadmap, PRD, spec, audit report, TODO list, migration plan) into atomic, gated, risk-classified tasks — plus a batched decision ledger, a gate policy and a wave plan — that an autonomous agent loop (Ralph loop / claude-autorun) executes unattended between exactly two human gates. Use this skill whenever the user wants to run a document with an agent loop, asks "can Claude autorun this doc", wants to turn a roadmap/PRD/spec into tasks or GitHub issues for agents, mentions doc-triage, grilling a document, or preparing work for overnight/non-stop agent execution. Also trigger when a user drops a planning document and asks to "make this runnable", "split this into tasks", or "prepare this for the loop" — even if they don't name the skill. Also used non-interactively by the runner in chain mode to triage the next planned wave.
+description: Transform any planning document (roadmap, PRD, spec, audit report, TODO list, migration plan) into atomic, gated, risk-classified tasks — plus a batched decision ledger, a gate policy and a wave plan — that an autonomous agent loop (Ralph loop / claude-autorun) executes unattended between exactly two human gates. Use this skill whenever the user wants to run a document with an agent loop, asks "can Claude autorun this doc", wants to turn a roadmap/PRD/spec into tasks or GitHub issues for agents, mentions doc-triage, grilling a document, or preparing work for overnight/non-stop agent execution. Also trigger when a user drops a planning document and asks to "make this runnable", "split this into tasks", or "prepare this for the loop" — even if they don't name the skill. Also used non-interactively by `agent plan` (plan mode — from the agent team's PRD, architecture and ADRs) and by the runner (chain mode — to triage the next planned milestone).
 ---
 
 # Doc Triage
@@ -27,14 +27,21 @@ is required (declared in `.agent/GATES.md`):
 | Gate | When | What the human does |
 |---|---|---|
 | **1 — Decisions & plan** | before the loop | answers the decision batch once, reads `.agent/PLAN-SUMMARY.md`, runs `agent approve` |
-| **2 — Final review** | when the run ends | reviews and merges the final PR the loop opened |
+| **2 — Releases** | each time a milestone (wave) verifies | reviews and merges the release PR the loop opened — whenever they like; the loop never waits |
 
-Between the two, everything proceeds on green: each task's shell gate, one or
-more skeptics that must fail to refute the work, an end-to-end verification
-when the task declares one, a merge train, and an integration gate (build +
-test + smoke) at the end of each wave — after which the next wave is triaged by
-this skill in **chain mode**, unattended. The only mid-run escalation is
-**slice-review**: a wave that cannot verify.
+Between the two, everything proceeds on green, ticket by ticket: a developer
+agent implements it in its own worktree, its shell gate passes, a pull request
+opens for it (linked to its GitHub issue, in its milestone), one or more
+reviewer agents must fail to refute it — their reviews are posted on the PR —,
+a QA agent demonstrates it end to end when the ticket declares `verify:`, and
+the merge train lands it on the integration branch. At the end of each wave an
+integration gate (build + test + smoke) runs, the milestone's release PR opens,
+and the next wave is triaged by this skill in **chain mode**, unattended. The
+only mid-run escalation is **slice-review**: a wave that cannot verify.
+
+A wave is a **milestone**. Tasks are grouped into **epics** (`.agent/EPICS.md`),
+and the loop mirrors the three levels on GitHub: milestone → epic issue →
+ticket sub-issues, one PR per ticket.
 
 Two consequences shape every phase below:
 
@@ -42,9 +49,10 @@ Two consequences shape every phase below:
   is worse.** Resolve everything the evidence resolves; batch only what it
   cannot; guess nothing that is a business rule.
 - **Nothing in the queue may assume a human will step in mid-run.** `review`
-  tasks run autonomously under reinforced skeptics and are flagged in the
-  final PR. `owner` tasks never run: they are the final PR's checklist, so no
-  runnable task may depend on one.
+  tasks run autonomously under reinforced reviewers and are flagged in the
+  release PR. `owner` tasks never run: they are the release PR's checklist
+  (and a GitHub issue assigned to the owner), so no runnable task may depend
+  on one.
 
 ## The three phases
 
@@ -111,7 +119,7 @@ anything. The essentials:
    inline, accept all defaults, edit the file, or leave rows open — open rows
    become `deferred` at `agent approve`, and the loop implements them
    parametrically with the recommended default, marked indicative, to be
-   settled at the final PR.
+   settled when the owner reviews the release PRs.
 5. **Apply the answers, once.** Record them in the ledger (`answered` +
    `answer`), restate each in one line, never re-ask. Structural answers
    (scope, splits, ordering, a risk relaxation) shape the emission;
@@ -145,7 +153,9 @@ Emit, in this order:
    (auto|review|owner), `deps`, `gate`, `wave`, and when they apply
    `decisions` (ledger ids the task depends on), `verify` (a one-line
    end-to-end scenario for behavioral tasks), `sensitive` (money, security,
-   data, privacy, legal…), `skeptics` (an explicit count). A wrong risk class
+   data, privacy, legal…), `skeptics` (an explicit count), `epic` (its epic
+   id in `.agent/EPICS.md`) and `covers` (the requirement ids it satisfies,
+   when the source has ids such as FR-n). A wrong risk class
    is the single most dangerous mistake this skill can make; when unsure,
    classify stricter.
 2. **The smoke path.** If the repo has no command that exercises the slice end
@@ -158,7 +168,11 @@ Emit, in this order:
    leave `decision_gate: pending` — only `agent approve` changes it.
 4. **`.agent/DECISIONS.md`** — the ledger with the user's answers applied.
 5. **`.agent/WAVES.md`** from `assets/WAVES.md`: one row per wave, wave 1
-   `queued`, the rest `planned`, each with the source section it consumes.
+   `queued`, the rest `planned`, each with the source section (and the
+   requirement ids) it consumes. Each wave becomes a GitHub milestone.
+   **`.agent/EPICS.md`** from `assets/EPICS.md`: one row per epic (id, title,
+   first wave, requirement ids). Each epic becomes a parent issue whose
+   sub-issues are its tickets.
 6. **`.agent/PLAN-SUMMARY.md`**: the approach (the architecture the tasks
    implement, in a few lines a reviewer can approve or reject), the
    auto-resolved list with evidence, the task table, waves, splits, owner
@@ -170,6 +184,54 @@ Finish by telling the user what gate 1 consists of: answer any open rows in
 `.agent/DECISIONS.md` (or leave them to be deferred), read
 `.agent/PLAN-SUMMARY.md`, then `agent approve` and `agent run`.
 
+## Plan mode — from the team's specs, unattended
+
+`agent plan` runs a planning team before you: an analyst (brief), a researcher,
+a product manager (PRD with FR-n ids, epics E-n and milestones M-n), a UX
+designer, and an architect (architecture + ADRs). Then it invokes this skill in
+plan mode. The prompt says `PLAN STAGE: planner` and names the spec folder.
+Everything in the three phases applies, except that **you can ask nothing —
+the owner answers the ledger at gate 1, which comes right after you**:
+
+- `input.md` is a manifest: `project: greenfield|brownfield`, the owner's
+  sources (`- prototype: <path>`, `- document: <path>`) and their words. A
+  **prototype** (interactive HTML, fake data) is the reference for screens:
+  every ticket that builds or changes a screen gets `ref: <its page>` and a
+  `verify:`; logic its scripts fake is a rule → a ledger row, its data is never
+  a requirement. A **document** (roadmap, spec) is adopted, not rewritten. In a
+  **greenfield** project M1 opens with the walking skeleton (scaffold + the
+  quality-gate commands + one path through every layer), and the gate of each
+  scaffold ticket is something the ticket itself creates.
+- Inputs, in order of authority: the owner's request (`input.md`), the PRD,
+  the architecture and the ADRs, the UX spec, the research, the brief — and
+  the repository, which beats any of them on what currently exists. Read
+  `.agent/DECISIONS.md`: the team already logged its questions there.
+- Phase 1 as usual, against the repo. The PRD's milestones are the waves —
+  keep their ids (M1 → wave 1) and their order; M1 is the vertical slice.
+  Report any milestone that is not vertical, any FR without acceptance
+  criteria, and any contradiction between PRD, ADRs and repo in
+  PLAN-SUMMARY.md § Doc drift.
+- Phase 2 without the human: resolve what the evidence resolves; a remaining
+  genuine decision becomes a ledger row with status **`open`** (gate 1 is
+  next) and a recommended default — never a duplicate of a row the team
+  already wrote.
+- Phase 3, always as local files: wave 1 (M1) tickets with `epic:` and
+  `covers:`; `.agent/EPICS.md` (the PRD's epics); `.agent/WAVES.md` (one row
+  per milestone, the FR ids each consumes in the source column);
+  `.agent/GATES.md` with the integration commands from the architecture's
+  quality gates (verified, or created by an M1 ticket — the smoke path rule
+  applies); and `.agent/PLAN-SUMMARY.md`, which opens with links to the spec
+  folder and the ADRs and contains a **coverage table** (FR → tickets or
+  milestone). Keep GATES.md's `plan`, `spec_dir`, `adr_dir` and
+  `decision_gate` keys unchanged.
+- Tickets quote what the developer needs from the specs (the acceptance
+  criteria of the FRs they cover, the contract from the architecture, the
+  relevant ADR decision) — the developer reads the ticket first and the specs
+  only when pointed there.
+- Do not commit: the orchestrator commits each planning stage. The last line
+  of your final response is `STAGE: DONE`, or `STAGE: BLOCKED <why>` if no
+  defensible M1 can be cut from the specs.
+
 ## Chain mode — triaging the next wave, unattended
 
 The runner invokes this skill in chain mode after a wave's integration gate is
@@ -178,7 +240,10 @@ green, in its own worktree, with no human attached. The prompt says
 
 - Read `.agent/WAVES.md`; take the next `planned` wave. Read
   `.agent/PLAN-SUMMARY.md`, `.agent/DECISIONS.md`, `.agent/PROGRESS.md` and
-  `CONTEXT.md` first — they are what the previous waves learned.
+  `CONTEXT.md` first — they are what the previous waves learned. When
+  `.agent/GATES.md` names a `spec_dir`, the team's PRD, architecture and ADRs
+  define the wave's scope: tickets carry `epic:` and `covers:`, and an epic
+  the wave introduces is added to `.agent/EPICS.md`.
 - Phase 1 against the repository **as it is now**: the previous wave changed
   it. Recon outputs (`docs/plans/…`) from the previous wave are inputs.
 - Phase 2 without the human: resolve what the evidence resolves; every
@@ -242,7 +307,7 @@ consumes the recon output. Do not guess at fifty unknown files.
 or secret deletion, production deploys, live-DB migrations, key rotation,
 dependency removal, anything the source document itself marks as needing a
 human / a live system / team coordination. No answer converts these to
-`auto` — the human does them after gate 2, from the final PR's checklist, and
+`auto` — the human does them after gate 2, from the release PR's checklist, and
 nothing runnable depends on them.
 
 **Already-done work is not re-emitted.** Check git log and the repo state for

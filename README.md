@@ -1,189 +1,290 @@
 # agent-workflow
 
-Transformer un document de planification en tâches, et laisser des agents les
-coder, les relire, les vérifier et les intégrer tout seuls — la nuit, pendant
-que tu dors. **Tu interviens deux fois, pas plus** : au début pour trancher et
-approuver, à la fin pour relire le PR.
+Une petite équipe d'agents Claude qui mène un projet de l'idée aux PR fusionnés
+— analyse, recherche, PRD, UX, architecture, tickets, code, revue, QA — pendant
+que tu fais autre chose. L'esprit de BMAD et de Spec Kit (des rôles
+spécialisés ; spec → plan → tickets → code), tenu dans une boucle bash sans
+dépendance : un agent neuf par étape, l'état dans git et dans `.agent/`,
+GitHub comme tableau de bord.
 
-## Les deux portes
+**Tu interviens deux fois, pas plus** : au début pour trancher un lot de
+décisions et approuver le plan, puis à chaque jalon pour fusionner un PR de
+release — quand tu veux : la boucle ne t'attend pas.
+
+## L'équipe
+
+| Rôle | Fiche | Ce qu'il produit |
+|---|---|---|
+| Analyste | `agents/analyst.md` | `brief.md` : problème, utilisateurs, périmètre, existant (avec chemins) |
+| Chercheur | `agents/researcher.md` | `research.md` : options, versions, pièges — sourcés et datés |
+| PM | `agents/pm.md` | `prd.md` : exigences FR-n testables, épopées, jalons (M1 = tranche verticale) |
+| Designer UX | `agents/ux.md` | `ux.md` : parcours, écrans, états, textes (seulement s'il y a une interface) |
+| Architecte | `agents/architect.md` | `architecture.md` + un ADR par choix coûteux à défaire, et les commandes build/test/smoke |
+| Planificateur (PO / SM) | `agents/planner.md` + skill `doc-triage` | jalons, épopées, tickets atomiques avec gate, classe de risque, traçabilité FR → ticket |
+| Développeur | `agents/developer.md` | le code d'**un** ticket, dans son worktree, test d'abord |
+| Relecteur | `agents/reviewer.md` + charte | une revue postée sur le PR ; il doit échouer à réfuter, sinon retour au dev |
+| QA | `agents/qa.md` + skill `verify` | le scénario du ticket joué pour de vrai, PASS / FAIL / BLOCKED avec preuves |
+
+Chaque fiche est un sous-agent Claude Code (front-matter `name`, `tools`…) :
+le runner la passe en prompt système de l'agent concerné, et tu peux aussi
+l'utiliser en interactif.
+
+## Le déroulé
 
 ```
- triage ──▶ ① DÉCISIONS & PLAN ──▶ ··· boucle autonome ··· ──▶ ② PR FINAL
-            agent approve              (aucun humain)          tu relis, tu merges
+agent plan "idée" ─▶ analyste → chercheur → PM → UX → architecte → planificateur
+                     docs/specs/<plan>/ · docs/adr/ · .agent/ (jalons, épopées, tickets M1)
+                     leurs questions → .agent/DECISIONS.md, en UN lot, chacune avec un défaut
+                                        │
+ ① agent approve ◀──────────────────────┘ tu réponds au lot, tu approuves le plan
+     │ publie sur GitHub : jalon M1 → épopées → tickets (sous-issues)
+     ▼
+ agent run ─▶ pour chaque ticket, en parallèle, chacun dans son worktree :
+                développeur → gate → PR brouillon (« Closes #n ») → relecteur(s), revue sur le PR
+                → QA de bout en bout → PR prêt → merge train → fusionné, issue fermée
+              fin de jalon : gate d'intégration (build + test + smoke)
+                → ② PR de release M1 → main (tu fusionnes quand tu veux), jalon fermé
+                → le planificateur trie M2 tout seul → … jusqu'au dernier jalon
 ```
 
-| Porte | Quand | Toi | Commande |
-|---|---|---|---|
-| **① Décisions & plan** | avant le run | tu réponds **en une fois** au lot de décisions, tu relis le plan | `agent approve` |
-| **② Revue finale** | fin du run | tu relis et merges le PR que la boucle a ouvert | — (GitHub/GitLab) |
+Ce qu'on voit sur GitHub (miroir de `.agent/`, qui reste la source de vérité) :
 
-Entre les deux, tout avance au vert, sans toi : gate shell → sceptiques qui
-doivent échouer à réfuter → vérification de bout en bout → intégration →
-PR empilé → gate d'intégration de fin de vague → triage automatique de la
-vague suivante. La seule escalade en cours de route est le **slice-review** :
-une vague qui ne peut pas être vérifiée.
+| Dans `.agent/` | Sur GitHub |
+|---|---|
+| une vague de `WAVES.md` | un jalon `<plan> · M<n> — <tranche>`, fermé quand il est vérifié |
+| une épopée de `EPICS.md` | une issue `epic`, parente de ses tickets, fermée avec le dernier |
+| un ticket `queue/*.md` | une issue `agent:task` + `risk:*`, sous-issue de son épopée, dans son jalon ; `status:running` / `status:parked` |
+| un ticket en cours | la branche `task/<id>` et son PR (brouillon → prêt → fusionné) vers la branche d'intégration |
+| la revue, la QA | des revues et commentaires sur ce PR, et le statut de commit `agent-workflow/review` |
+| un jalon vérifié | un instantané `<intégration>-m<n>` et son **PR de release** vers `main` |
+| une tâche `owner` | une issue qui t'est assignée, et une case à cocher du PR de release |
+
+## Ce que tu lui donnes
+
+Ce qui arrive en vrai, rarement un PRD propre. `agent plan` prend n'importe
+quel mélange :
+
+| Tu as reçu | Commande | Ce que l'équipe en fait |
+|---|---|---|
+| une maquette HTML interactive (données factices) | `agent plan ~/Downloads/maquette/ "notes éventuelles"` | les écrans, champs, libellés et interactions **sont** le besoin : extraits, pas redessinés. Chaque ticket d'écran porte `ref:` vers sa page — le développeur la reproduit, le relecteur et la QA comparent avec elle. Les données factices ne sont jamais reprises ; la logique que ses scripts simulent (totaux, filtres, statuts) devient une décision, avec le comportement de la maquette comme défaut |
+| une roadmap, une spec, un PRD | `agent plan docs/ROADMAP.md` | adopté, pas réécrit : numéroté, rendu testable, découpé en jalons et tickets. `--quick` pour aller droit aux tickets |
+| une idée | `agent plan "un back-office pour les remboursements"` | toute l'équipe |
+| un peu de tout | `agent plan maquette/ docs/brief.pdf "priorité : la facturation"` | tes mots priment sur les documents, le dépôt prime sur tout ce qui décrit l'existant |
+
+Une source hors git est copiée dans `docs/specs/<plan>/` (commitée, pour que
+chaque worktree l'ait) ; une source déjà dans le dépôt reste où elle est.
+
+**Projet vierge ou existant** — détecté (clé `project:` de `.agent/GATES.md`
+pour forcer) :
+
+- **greenfield** : l'architecte choisit la pile (un ADR par choix, celle de la
+  maquette de préférence) et M1 commence par un squelette qui marche :
+  scaffold, commandes build/test/smoke, un chemin réel à travers toutes les
+  couches ;
+- **brownfield** : la pile et les conventions sont des faits, pas des choix ;
+  on planifie des changements, jamais une réécriture de ce qui existe.
+
+Les rôles se sautent seuls quand ils n'ont rien à apporter (pas de recherche
+utile, pas d'interface) : pas de cérémonie pour un petit changement.
 
 ## Les commandes
 
 ```bash
-agent approve      # porte ① : approuver décisions + plan
-agent run          # lancer la boucle (préflight d'abord)
-agent status       # où j'en suis + quoi faire maintenant   ← EN CAS DE DOUTE : ÇA
-agent finish       # porte ② à la main (rejoue le gate d'intégration, ouvre le PR final)
+agent plan <sources…>    # l'équipe planifie, sans te poser de question
+agent decisions          # le lot de décisions à trancher
+agent approve            # porte ① : approuver, publier jalons/épopées/tickets sur GitHub
+agent run                # la boucle de livraison (préflight d'abord)
+agent status             # où j'en suis + quoi faire maintenant   ← EN CAS DE DOUTE : ÇA
 
-agent preflight    # tout vérifier sans rien lancer
-agent decisions    # le registre des décisions
-agent logs [id]    # regarder un agent travailler en direct
-agent retry <id>   # relancer une tâche parquée, après correction
-agent review <id>  # (secours) faire une tâche soi-même, sous supervision
-agent done <id>    # (secours) déclarer faite une tâche faite à la main
+agent sync               # republier sur GitHub ce qui manque
+agent finish             # (secours) gate d'intégration + PR de release à la main
+agent preflight          # tout vérifier sans rien lancer
+agent logs [id]          # regarder un agent travailler en direct
+agent retry <id>         # relancer un ticket parqué, après correction
+agent review <id>        # (secours) faire un ticket soi-même, sous supervision
+agent done <id>          # (secours) déclarer fait un ticket fait à la main
 ```
 
-`agent status` répond toujours à « et maintenant ? ». `agent done` n'est plus
-un déblocage de routine : la boucle n'attend jamais personne en cours de run.
+`agent plan` : `--quick` (planificateur seul : petit changement, ou PRD déjà
+écrit), `--from <étape>` (refaire à partir de là), `--only <étape>`,
+`--name <slug>`, `--no-research`, `--no-ux`. Étapes : `analyst researcher pm
+ux architect planner`. Relancé sans option, il reprend après la dernière
+étape faite ; avec une autre demande, il refait tout.
 
 ## Installation (une fois par poste)
 
 ```bash
 git clone <remote>/agent-workflow ~/tools/agent-workflow
-ln -s ~/tools/agent-workflow/skills/doc-triage ~/.claude/skills/doc-triage
-ln -s ~/tools/agent-workflow/skills/verify ~/.claude/skills/verify     # optionnel, pour l'usage interactif
 echo 'export PATH="$HOME/tools/agent-workflow/scripts:$PATH"' >> ~/.zshrc && source ~/.zshrc
-# macOS : brew install coreutils jq
-# PR automatiques : gh auth login   (ou glab auth login)
+brew install coreutils jq        # macOS
+gh auth login                    # PR, issues, jalons (ou glab auth login : PR/MR seulement)
+
+# Optionnel, pour l'usage interactif dans Claude Code :
+ln -s ~/tools/agent-workflow/skills/doc-triage ~/.claude/skills/doc-triage
+ln -s ~/tools/agent-workflow/skills/verify ~/.claude/skills/verify
+mkdir -p ~/.claude/agents && ln -s ~/tools/agent-workflow/agents/*.md ~/.claude/agents/
 ```
 
-Le runner lit la charte des sceptiques et le skill `verify` directement dans
+Le runner lit les rôles, la charte du relecteur et les skills directement dans
 ce dépôt : rien d'autre à installer. `agent preflight` dit ce qui manque.
 
-## Un seul dossier : `.agent/`
-
-```
-.agent/
-├── queue/            # les tâches                      → committé
-├── PLAN-SUMMARY.md   # le plan (approche, vagues…)    → committé — porte ①
-├── DECISIONS.md      # le registre des décisions       → committé — porte ①
-├── GATES.md          # la politique des portes         → committé
-├── WAVES.md          # le découpage en vagues          → committé
-├── PROGRESS.md       # journal des agents              → committé
-├── HUMAN-INBOX.md    # parquées, owner, escalades      → committé
-└── run/              # état, logs, coûts               → jamais committé
-```
-
-Le runner commite lui-même ce qu'il écrit dans `.agent/` (commits
-`chore(agent): …`) et exclut `.agent/run/` via `.git/info/exclude` : rien à
-ajouter à ton `.gitignore`. `CONTEXT.md` (glossaire du projet) reste à la
-racine : il appartient au projet, pas à un run.
-
-Les worktrees des tâches vivent **hors du dépôt**, dans
-`../.agent-worktrees/<dépôt>/` (`WT_ROOT` pour changer) : un par tâche en
-cours, plus `_integration` où se jouent les fusions.
-
-## Utilisation
+## Un projet de A à Z
 
 ```bash
-# 1. Une branche d'intégration dédiée, dans son worktree (jamais sur main)
+# 0. Une branche d'intégration pour les agents, dans son worktree (jamais sur main)
 cd ~/devlab/monprojet
-git worktree add ../monprojet-agent -b agent/ma-tranche
+git worktree add ../monprojet-agent -b agent/develop
 cd ../monprojet-agent
 
-# 2. Trier le document
-claude
-> Trie docs/ROADMAP.md avec doc-triage pour la boucle autonome.
-#   → il résout seul tout ce que le dépôt et le document disent
-#   → il te pose UNE fois le lot de vraies décisions (avec un défaut recommandé chacune)
-#   → il produit .agent/ : queue (vague 1), GATES, DECISIONS, WAVES, PLAN-SUMMARY
+# 1. L'équipe planifie — sans toi, ~15-30 min
+agent plan docs/besoin.md        # ou : agent plan "Un back-office pour gérer les remboursements"
 
-# 3. Porte ① — ~10 min
-agent decisions          # réponds dans .agent/DECISIONS.md (ou laisse : défaut indicatif)
-#   relis .agent/PLAN-SUMMARY.md : Approche, Auto-résolu, Owner, Gate debt
-agent approve
+# 2. Porte ① — ~10 min
+agent decisions                  # réponds dans .agent/DECISIONS.md (ou laisse : défaut indicatif)
+#   relis .agent/PLAN-SUMMARY.md (approche, couverture FR → tickets, décisions),
+#   au besoin docs/specs/<plan>/prd.md et docs/adr/
+agent approve                    # publie jalon M1, épopées et tickets sur GitHub
 
-# 4. Lancer, et aller dormir
+# 3. Lancer, et faire autre chose
 tmux new -d -s run 'agent run'
 
-# 5. Porte ② — le matin
-agent status             # te donne le lien du PR final
+# 4. Suivre sur GitHub (jalons, issues, PR) ou avec agent status.
+#    Quand un PR de release arrive : relis, fusionne. La boucle a déjà enchaîné.
 ```
+
+Autres entrées :
+
+- **Une maquette HTML** : `agent plan ~/Downloads/maquette/` (voir « Ce que tu
+  lui donnes »).
+- **Un PRD ou une spec existe déjà** : `agent plan docs/PRD.md` (adopté tel
+  quel), ou `--quick` pour aller droit aux tickets.
+- **Un petit changement** : `agent plan --quick "corriger l'export CSV des factures"`.
+- **Trier un document à la main, en dialoguant** : dans `claude`, « trie
+  docs/ROADMAP.md avec doc-triage » — il pose son lot de questions en direct,
+  puis `agent approve` et `agent run` comme ci-dessus.
+
+Un plan par branche d'intégration : un autre projet ou une autre grosse
+fonctionnalité vit dans son propre worktree, avec son propre `agent plan`.
+
+**Protection de branches conseillée** : protège `main` (revue requise) — les
+PR de release sont ta porte. La branche d'intégration (`agent/develop`)
+appartient aux agents : ne la protège pas, ou seulement en exigeant le statut
+`agent-workflow/review`. Un `develop` tout court est dans
+`PROTECTED_BRANCHES` par défaut (souvent partagé) : préfère `agent/develop`,
+ou retire `develop` de la liste si tu la dédies aux agents.
 
 ### Répondre aux décisions
 
 Chaque ligne de `.agent/DECISIONS.md` a un défaut recommandé. Pour chacune :
 
 - `status: answered` + `answer` (vide = défaut accepté) → la décision **lie**
-  les tâches qui la citent ;
+  les tickets qui la citent ;
 - ou rien : `agent approve` la passe en `deferred`. La boucle l'implémente
   alors **paramétriquement** avec le défaut (un seul paramètre nommé à
-  changer), marque chaque endroit `INDICATIVE(<id>)` et la liste dans le PR
-  final. Elle n'invente jamais une règle métier, et ne s'arrête jamais pour
-  en attendre une.
+  changer), marque chaque endroit `INDICATIVE(<id>)` et la liste dans les PR
+  de release. Elle n'invente jamais une règle métier, et ne s'arrête jamais
+  pour en attendre une.
 
 Une règle découverte en cours de route est traitée pareil
-(`INDICATIVE(NEW)`) et ajoutée au registre en `deferred` (`D-<tâche>-<n>`).
+(`INDICATIVE(NEW)`) et ajoutée au registre en `deferred` (`D-<ticket>-<n>`).
 
-## Ce qui se passe entre les portes
+## Un seul dossier : `.agent/`
 
-Pour chaque tâche, dans son propre worktree, jusqu'à `PARALLEL` à la fois
-(ordre topologique, chemin critique d'abord) :
+```
+.agent/
+├── queue/            # les tickets                      → committé
+├── PLAN-SUMMARY.md   # le plan, la couverture FR        → committé — porte ①
+├── DECISIONS.md      # le registre des décisions        → committé — porte ①
+├── GATES.md          # la politique des portes          → committé
+├── WAVES.md          # les jalons                       → committé
+├── EPICS.md          # les épopées                      → committé
+├── PROGRESS.md       # journal des agents               → committé
+├── HUMAN-INBOX.md    # parqués, owner, escalades        → committé
+└── run/              # état, logs, coûts, PR, tracker   → jamais committé
+docs/specs/<plan>/    # input, brief, research, prd, ux, architecture → committé
+docs/adr/             # les ADR (ou le dossier d'ADR existant du dépôt)
+```
 
-1. **Implémentation** — `claude -p`, contexte vierge, la fiche + ses décisions.
-2. **Gate shell** — la commande de la fiche, exit 0 ; sinon nouvel essai, puis parking.
-3. **Sceptiques** — 1 à 5 `claude -p` indépendants, en lecture seule, chacun
-   avec une lentille (intégrité, cas limites, argent, sécurité, données…). Ils
-   doivent **tous** échouer à réfuter (`VERDICT: NOT_REFUTED`) ; sinon tour de
-   correction sur leurs constats, `MAX_REVIEW_ROUNDS` fois, puis parking.
-   Nombre : `skeptics:` de la fiche, sinon 3 si `sensitive:`, 2 si `review`, 1 sinon.
-4. **Vérification e2e** — si la fiche a `verify:`, un agent démarre l'appli et
-   joue le scénario (skill `verify`). FAIL → correction. BLOCKED (secret,
-   service externe…) → dette listée au PR final.
-5. **Intégration** — fusion `--no-ff` dans le worktree `_integration`, gate
-   rejoué si d'autres tâches ont atterri entre-temps, puis avance rapide de la
-   branche d'intégration. Conflit → la tâche est relancée sur la base à jour.
-6. **Push contrôlé + PR empilé** — l'orchestrateur (jamais l'agent) pousse
-   `task/<id>` et ouvre son PR sur la branche d'intégration ; il se marque
-   fusionné tout seul.
+Le runner commite lui-même ce qu'il écrit dans `.agent/` (commits
+`chore(agent): …`), `agent plan` commite chaque étape (`docs(plan): …`), et
+`.agent/run/` est exclu via `.git/info/exclude` : rien à ajouter à ton
+`.gitignore`. Les worktrees des tickets vivent **hors du dépôt**, dans
+`../.agent-worktrees/<dépôt>/` (`WT_ROOT` pour changer).
 
-En fin de vague : **gate d'intégration** (build + test + smoke de
-`GATES.md`), puis triage non interactif de la vague suivante (`auto_chain`),
-puis on continue. Quand il ne reste rien : **PR final** vers le tronc
-(auto-merge optionnel, il attend quand même la revue requise).
+## Ce qui se passe pour chaque ticket
+
+Jusqu'à `PARALLEL` à la fois (ordre topologique, chemin critique d'abord),
+chacun dans son worktree, sur `task/<id>` :
+
+1. **Développeur** — `claude -p`, contexte vierge, rôle `developer`, le ticket
+   + ses décisions.
+2. **Gate shell** — la commande du ticket, exit 0 ; sinon nouvel essai, puis parking.
+3. **PR du ticket** — l'orchestrateur (jamais l'agent) pousse `task/<id>` et
+   ouvre un PR **brouillon** vers la branche d'intégration : « Closes #n »,
+   jalon, épopée, gate, décisions.
+4. **Relecteur(s)** — 1 à 5 agents indépendants, en lecture seule, chacun avec
+   une lentille (intégrité, cas limites, argent, sécurité, données…). Chaque
+   revue est **postée sur le PR**. Ils doivent tous échouer à réfuter
+   (`VERDICT: NOT_REFUTED`) ; sinon le développeur corrige leurs constats,
+   `MAX_REVIEW_ROUNDS` fois, puis parking. Nombre : `skeptics:` du ticket,
+   sinon 3 si `sensitive:`, 2 si `review`, 1 sinon.
+5. **QA** — si le ticket a `verify:`, un agent démarre l'appli et joue le
+   scénario ; son rapport est posté sur le PR. FAIL → correction. BLOCKED
+   (secret, service externe…) → dette listée au PR de release.
+6. **PR prêt** — sorti de brouillon, statut `agent-workflow/review` vert.
+7. **Merge train** — fusion `--no-ff` dans le worktree `_integration`, gate
+   rejoué si d'autres tickets ont atterri entre-temps, avance de la branche
+   d'intégration, push : GitHub marque le PR fusionné, l'issue se ferme (et
+   l'épopée avec son dernier ticket). Conflit → le ticket est relancé sur la
+   base à jour, sur le même PR.
+
+En fin de jalon : **gate d'intégration** (build + test + smoke de
+`GATES.md`), **PR de release** vers le tronc (auto-merge optionnel), jalon
+fermé, puis triage non interactif du jalon suivant (`auto_chain`), et on
+continue. Le PR de release porte un instantané `<intégration>-m<n>` : ce que
+tu relis est exactement ce qui a été vérifié, même si la boucle a avancé
+depuis. Un PR de release englobe les précédents non fusionnés.
 
 ## Quand ça se passe mal
 
 | Situation | Quoi faire |
 |---|---|
 | Je ne sais pas où j'en suis | `agent status` |
+| `agent plan` s'arrête sur une étape | Le rapport est dans `.agent/run/logs/plan/<étape>.md`. Corrige (ou complète le doc d'entrée), puis `agent plan` : il reprend à cette étape |
 | `agent run` refuse de démarrer | `agent preflight` : il dit quoi corriger (porte ① non franchie, cycle de dépendances, gate manquant…) |
-| Une tâche est parquée | `agent status` donne la raison et les constats ; le travail est sur `parked/<id>`. Corrige la fiche, puis `agent retry <id>` — la tentative suivante est invitée à reprendre `parked/<id>` |
-| `⛔ slice-review` | La vague ne peut pas être vérifiée (tâches parquées, gate d'intégration rouge, vague suivante intriable sans toi). Détail dans `.agent/HUMAN-INBOX.md`. Corrige, puis `agent run` : la relance vaut réponse |
-| Je veux voir ce qu'il fait | `agent logs` (une seule tâche en cours) ou `agent logs <id>` |
-| Rien ne s'affiche depuis 20 min | Normal : implémentation + sceptiques + vérification prennent 10-40 min par tâche |
+| Un ticket est parqué | Son PR reste ouvert en brouillon avec la raison, l'issue passe `status:parked`, le travail est aussi sur `parked/<id>`. Corrige la fiche, puis `agent retry <id>` |
+| `⛔ slice-review` | Le jalon ne peut pas être vérifié (tickets parqués, gate d'intégration rouge, jalon suivant intriable sans toi). Détail dans `.agent/HUMAN-INBOX.md`. Corrige, puis `agent run` : la relance vaut réponse |
+| Je veux voir ce qu'il fait | Les PR sur GitHub, `agent logs` (un seul ticket en cours) ou `agent logs <id>` |
+| Rien ne bouge depuis 20 min | Normal : dev + revue + QA prennent 10-40 min par ticket |
 | Il dort | Limite d'usage : il reprend seul au reset, tous les workers ensemble. La ligne `queue start` de `queue.log` dit quel compte est dépensé |
 | `reset time unparseable` en boucle | Il ne connaît pas l'heure de reset : attente qui double à chaque échec, reprise dès que ça passe |
 | Il s'est arrêté seul | 3 parkings de suite = panne systémique, ou budget atteint. `agent status`, corrige, `agent run` |
 | Crash, Ctrl-C, Mac éteint | `agent run` : les workers encore vivants sont adoptés, les autres reprennent dans leur worktree |
 | `checkout d'intégration modifié hors orchestrateur` | Quelqu'un (ou un agent évadé) a modifié un fichier suivi dans le checkout du run. Range-le, puis `agent run` |
-| Une tâche ne doit PAS tourner | `risk: owner` dans **la fiche** — elle passe dans la checklist du PR final |
-| Pas de PR, juste un message | `gh`/`glab` non authentifié ou `pr_mode: off` : le corps du PR est prêt dans `.agent/run/logs/final-pr.md`, `agent finish` réessaie |
+| Un ticket ne doit PAS tourner | `risk: owner` dans **la fiche** — il passe dans la checklist du PR de release |
+| Pas de PR ni d'issue | `gh` non authentifié, remote non GitHub, `pr_mode: off` ou `tracker: off`. `agent preflight` le dit ; `agent sync` republie les issues, `agent finish` ouvre une release à la main |
 
-## Les tâches `review` et `owner`
+## Les tickets `review` et `owner`
 
-- **review** : exécutée par la boucle, sous sceptiques renforcés
-  (`skeptics_review`, 3 si `sensitive:`), et **signalée** dans sa propre
-  section du PR final. Tu la juges à la porte ②, avec le reste.
-- **owner** : jamais exécutée par la boucle. Elle figure en **checklist dans
-  le PR final** (les commandes exactes sont dans la fiche) ; tu la fais après
-  le merge, puis `agent done <id>`. Aucune tâche exécutable ne peut en
-  dépendre — le préflight le refuse.
+- **review** : exécuté par la boucle, sous relecteurs renforcés
+  (`skeptics_review`, 3 si `sensitive:`), et **signalé** dans sa propre
+  section du PR de release. Tu le juges là, avec le reste.
+- **owner** : jamais exécuté par la boucle. Une issue t'est assignée, et il
+  figure en **checklist dans le PR de release** (les commandes exactes sont
+  dans la fiche) ; tu le fais après le merge, puis `agent done <id>`. Aucun
+  ticket exécutable ne peut en dépendre — le préflight le refuse.
 - `agent review <id>` / `agent done <id>` restent des **secours** : reprendre à
-  la main une tâche que la boucle n'a pas su faire.
+  la main un ticket que la boucle n'a pas su faire.
 
 ## Ce que l'agent ne fera JAMAIS tout seul
 
 Deploys, suppressions de fichiers, réécriture d'historique git, migrations en
 prod, secrets, push. Bloqués mécaniquement (`--disallowedTools`) ou classés
-`owner` au triage. Le push lui-même est fait par l'orchestrateur, jamais vers
-une branche protégée (`PROTECTED_BRANCHES`), jamais en force.
+`owner` au triage ; l'équipe de planification n'a ni commit ni push. Le push
+est fait par l'orchestrateur, jamais vers une branche protégée
+(`PROTECTED_BRANCHES`, le tronc compris) ; il ne force (`--force-with-lease`)
+que les branches dont il est le seul auteur : `task/<id>` et les instantanés
+`<intégration>-m<n>`.
 
 ## Réglages
 
@@ -191,30 +292,35 @@ une branche protégée (`PROTECTED_BRANCHES`), jamais en force.
 
 | Clé | Défaut | Rôle |
 |---|---|---|
-| `integration_build` / `_test` / `_smoke` | — | gate d'intégration de fin de vague et d'`agent finish` |
+| `integration_build` / `_test` / `_smoke` | — | gate d'intégration de fin de jalon et d'`agent finish` |
 | `worktree_setup` | lockfile | installation des dépendances d'un worktree neuf (`none` = rien) |
-| `pr_mode` | `stacked` | `off` / `final` / `stacked` |
-| `auto_merge` | `off` | `gh pr merge --auto` sur le PR final |
-| `auto_chain` | `on` | trier seul la vague suivante |
+| `pr_mode` | `ticket` | `ticket` (un PR par ticket + une release par jalon) / `release` (releases seules) / `off` |
+| `tracker` | `auto` | miroir GitHub : jalons, épopées, tickets (`off` pour s'en passer) |
+| `auto_merge` | `off` | `gh pr merge --auto` sur chaque PR de release |
+| `auto_chain` | `on` | trier seul le jalon suivant |
 | `slice_review` | `on-failure` | `after-slice` = une pause, après la tranche verticale vérifiée |
-| `skeptics_default` / `_review` / `_sensitive` | 1 / 2 / 3 | sceptiques par tâche |
-| `trunk` | origin/HEAD | base du PR final |
+| `skeptics_default` / `_review` / `_sensitive` | 1 / 2 / 3 | relecteurs par ticket |
+| `trunk` | origin/HEAD | base des PR de release |
+| `plan` / `spec_dir` / `adr_dir` | écrits par `agent plan` | nom du plan, dossier des specs, dossier des ADR |
+| `project` / `prototype` | détectés par `agent plan` | `greenfield` / `brownfield` ; chemin de la maquette |
 
 Variables d'environnement (par run) :
 
 | Variable | Défaut | Rôle |
 |---|---|---|
-| `PARALLEL` | 2 | tâches simultanées |
-| `MODEL` / `SKEPTIC_MODEL` / `VERIFY_MODEL` / `CHAIN_MODEL` | sonnet | modèles par rôle |
-| `BUDGET_TOTAL` / `BUDGET_PER_RUN` | 40.00 / 5.00 | plafonds en $ (run complet / par appel) |
+| `PARALLEL` | 2 | tickets simultanés |
+| `MODEL` / `SKEPTIC_MODEL` / `VERIFY_MODEL` / `CHAIN_MODEL` | sonnet | modèles : dev / relecteur / QA / planificateur de jalon |
+| `PLAN_MODEL` / `PLAN_TURNS` / `PLAN_TIMEOUT` | `$MODEL` / 120 / 45m | l'équipe de planification (`opus` conseillé : peu d'appels, beaucoup d'enjeu) |
+| `BUDGET_TOTAL` / `BUDGET_PER_RUN` | 40.00 / 5.00 | plafonds en $ (cumulé, plan compris / par appel) |
 | `MAX_TURNS` / `RUN_TIMEOUT` | 150 / 30m | par implémentation |
 | `MAX_ATTEMPTS` / `MAX_REVIEW_ROUNDS` | 2 / 2 | avant parking |
 | `CONSEC_FAIL_LIMIT` | 3 | parkings de suite avant arrêt |
 | `VERIFY_STRICT` | 0 | 1 = BLOCKED compte comme un échec |
 | `WT_ROOT` | `../.agent-worktrees/<dépôt>` | où vivent les worktrees |
-| `PUSH_REMOTE` / `PROTECTED_BRANCHES` | origin / main master… | push contrôlé |
-| `QUEUE_MODE` | local | `local` / `github` / `gitlab` |
-| `PR_MODE`, `AUTO_MERGE`, `AUTO_CHAIN`, `SLICE_REVIEW`, `SKEPTICS_*` | GATES.md | surcharge ponctuelle |
+| `PUSH_REMOTE` / `PROTECTED_BRANCHES` | origin / main master develop… | push contrôlé |
+| `QUEUE_MODE` | local | `local` (+ miroir GitHub) / `github` / `gitlab` (issues comme source) |
+| `PR_MODE`, `TRACKER`, `AUTO_MERGE`, `AUTO_CHAIN`, `SLICE_REVIEW`, `SKEPTICS_*` | GATES.md | surcharge ponctuelle |
+| `AGENTS_DIR` | `agents/` de ce dépôt | les fiches de rôle |
 | `AGENT_CLAUDE_CONFIG_DIR` | profil par défaut | compte Claude utilisé (voir annexe) |
 
 ---
@@ -225,7 +331,7 @@ Variables d'environnement (par run) :
 
 > **Aucune règle métier n'est devinée.** Ce que le dépôt sait, le triage le
 > résout seul ; ce que toi seul sais, il te le demande — une fois, en lot ;
-> ce que tu ne tranches pas tourne en indicatif, visible au PR final.
+> ce que tu ne tranches pas tourne en indicatif, visible dans les PR de release.
 
 Le runner n'est pas la pièce importante — c'est une boucle bash volontairement
 bête. La pièce importante est le triage : extraire les décisions qui sont dans
@@ -246,25 +352,26 @@ minute), et te pose le reste d'un bloc.
 
 | Classe | Qui exécute | Quand un humain regarde |
 |---|---|---|
-| `auto` | La boucle | Porte ② |
-| `review` | La boucle, sous sceptiques renforcés | Porte ② — section dédiée du PR final |
-| `owner` | Un humain, jamais la boucle | Porte ② — checklist du PR final, après le merge |
+| `auto` | La boucle | Porte ② — le PR de release du jalon |
+| `review` | La boucle, sous relecteurs renforcés | Porte ② — section dédiée du PR de release |
+| `owner` | Un humain, jamais la boucle | Porte ② — issue assignée + checklist du PR de release, après le merge |
 
 Le risque = réversibilité × rayon d'impact, **pas** la difficulté. Un
 `rm -rf docs/old/` trivial est `owner` ; un triage de 400 erreurs de types
 pénible est `auto`. La **sensibilité** (argent, sécurité, données…) est un axe
-à part : le tag `sensitive:` ajoute des sceptiques avec la lentille
+à part : le tag `sensitive:` ajoute des relecteurs avec la lentille
 correspondante, quelle que soit la classe.
 
 ## Concepts à connaître
 
 - **Gate** : une commande shell, exit 0 = travail prouvé. Test de mauvaise
   foi : « l'agent peut-il passer ce gate en bâclant ? »
-- **Sceptique** : un agent neuf, en lecture seule, dont le seul travail est de
-  réfuter « ce diff accomplit la tâche, honnêtement, dans son périmètre ». Il
+- **Relecteur (sceptique)** : un agent neuf, en lecture seule, dont le seul
+  travail est de réfuter « ce diff accomplit la tâche, honnêtement, dans son périmètre ». Il
   cherche ce que le gate ne voit pas : tests supprimés, `@ts-ignore`, config
   relâchée, règle métier inventée. Sans verdict lisible = réfuté (fail closed).
-  Charte : `skills/doc-triage/references/skeptic-charter.md`.
+  Charte : `skills/doc-triage/references/skeptic-charter.md` ; sa revue est postée
+  sur le PR du ticket.
 - **Vérification e2e** : `verify:` dans la fiche = un scénario joué sur
   l'appli qui tourne, pas sur les tests. Skill : `skills/verify/SKILL.md`.
 - **Ratchet** : gate sur un métrique qui part sale — le compte ne doit jamais
@@ -297,7 +404,7 @@ Compiler tout le document d'un coup casse quatre choses :
 3. **Fatigue de décision.** 50 décisions d'un coup → « fais comme tu veux ».
 4. **La revue cesse d'être réelle.** 26 tâches se relisent ; 120 se tamponnent.
 
-D'où : le triage émet la **vague 1** (une tranche verticale) et planifie les
+D'où : le planificateur émet le **jalon M1** (une tranche verticale) et planifie les
 autres dans `WAVES.md`. Quand une vague passe son gate d'intégration, le
 runner relance le triage en **mode chaîne** — non interactif, sur le dépôt tel
 qu'il est devenu, les nouvelles décisions en `deferred` — et continue. Si la
@@ -313,7 +420,8 @@ dépôt, décision structurelle sans défaut défendable), c'est un slice-review
   partagée entre tous les workers. C'est une attente, pas un contournement.
 - **`--disallowedTools`** : `git push`, `filter-repo`, `reset`, `rebase`,
   `rm`, `supabase *` bloqués mécaniquement. Les sceptiques et la vérification
-  n'ont pas Write/Edit, et tout ce qu'ils modifieraient est annulé.
+  n'ont pas Write/Edit, et tout ce qu'ils modifieraient est annulé ; l'équipe
+  de planification n'a ni commit, ni push, ni checkout.
 - **Parking** : une tâche qui échoue (gate, sceptiques, vérification) est
   parquée sur `parked/<id>` avec ses constats ; la boucle continue avec le
   reste. 3 parkings consécutifs = arrêt complet.
@@ -454,4 +562,7 @@ puis `tail -f run.log` ou `agent status` pour suivre.
 Architecture : « Ralph loop » (Geoffrey Huntley — contexte frais par
 itération, l'état dans les fichiers, boucle bash bête) ; grilling adversarial
 et TDD-in-the-loop (Matt Pocock, aihero.dev) ; classes de risque, gates
-honnêtes, ratchet, tâches recon, sceptiques et portes : maison.
+honnêtes, ratchet, tâches recon, sceptiques et portes : maison. Rôles
+spécialisés et chaîne brief → PRD → architecture → tickets : inspirés de la
+BMad Method (docs.bmad-method.org) et de GitHub Spec Kit
+(github.github.io/spec-kit) — ici sans framework, un `claude -p` par rôle.

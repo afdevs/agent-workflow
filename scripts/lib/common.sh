@@ -12,6 +12,9 @@ SKILL_DIR="${SKILL_DIR:-$WF_HOME/skills/doc-triage}"
 TEMPLATES_DIR="$SKILL_DIR/assets"
 SKEPTIC_CHARTER="${SKEPTIC_CHARTER:-$SKILL_DIR/references/skeptic-charter.md}"
 VERIFY_SKILL_FILE="${VERIFY_SKILL_FILE:-$WF_HOME/skills/verify/SKILL.md}"
+# Les rôles de l'équipe (analyste, PM, architecte, développeur, relecteur, QA…) :
+# un fichier par rôle, au format des sous-agents Claude Code.
+AGENTS_DIR="${AGENTS_DIR:-$WF_HOME/agents}"
 
 AGENT_DIR="${AGENT_DIR:-.agent}"
 QUEUE_DIR="${QUEUE_DIR:-$AGENT_DIR/queue}"
@@ -22,6 +25,7 @@ DECISIONS="${DECISIONS:-$AGENT_DIR/DECISIONS.md}"
 GATES="${GATES:-$AGENT_DIR/GATES.md}"
 WAVES="${WAVES:-$AGENT_DIR/WAVES.md}"
 PLAN_SUMMARY="${PLAN_SUMMARY:-$AGENT_DIR/PLAN-SUMMARY.md}"
+EPICS="${EPICS:-$AGENT_DIR/EPICS.md}"
 QUEUE_MODE="${QUEUE_MODE:-local}"
 PUSH_REMOTE="${PUSH_REMOTE:-origin}"
 TASK_PREFIX="${TASK_PREFIX:-task}"
@@ -60,6 +64,22 @@ setting() { # setting <VAR_ENV> <clé GATES.md> <défaut>
   echo "${v:-$3}"
 }
 is_on() { case "$(echo "${1:-}" | tr '[:upper:]' '[:lower:]')" in on|1|true|yes|oui) return 0 ;; esac; return 1; }
+# Écrit <clé>: <valeur> dans le front-matter de GATES.md (ajoutée si absente).
+policy_set() { # policy_set <clé> <valeur>
+  [[ -f "$GATES" ]] || return 1
+  awk -v k="$1" -v v="$2" '
+    NR == 1 && /^---$/ { fm = 1; print; next }
+    fm && /^---$/ { if (!done) print k ": " v; fm = 0; done = 1; print; next }
+    fm && index($0, k ":") == 1 && !done { print k ": " v; done = 1; next }
+    { print }' "$GATES" > "$GATES.tmp" && mv -f "$GATES.tmp" "$GATES"
+}
+# PR : off | release (un PR de release par jalon) | ticket (un PR par ticket, plus
+# les releases). Anciens noms acceptés : final → release, stacked → ticket.
+pr_mode() {
+  case "$(setting PR_MODE pr_mode ticket)" in
+    off|none|no) echo off ;; release|final) echo release ;; *) echo ticket ;;
+  esac
+}
 
 # ------------------------------------------------------------------ états ---
 status_of() { local s="$STATE_DIR/state/$1"; [[ -f "$s" ]] && cat "$s" || echo pending; }
@@ -250,6 +270,21 @@ push_branch() { # push_branch <branche>  → 0 | 2 protégée | 3 pas de remote 
   git remote get-url "$PUSH_REMOTE" >/dev/null 2>&1 || return 3
   git push --quiet "$PUSH_REMOTE" "refs/heads/$b:refs/heads/$b" 2>&1   # sans '+' : jamais forcé
 }
+# Les branches dont l'orchestrateur est le SEUL auteur : task/<id> (une nouvelle
+# tentative la recrée sur une base à jour) et les instantanés de jalon
+# <intégration>-m<N>. Pour elles seules, --force-with-lease : le PR suit la
+# tentative en cours, et rien d'écrit par quelqu'un d'autre n'est écrasé.
+push_owned_branch() { # push_owned_branch <branche>
+  local b="$1"
+  case "$b" in
+    "$TASK_PREFIX"/*) ;;
+    "$(current_branch)"-m[0-9]*) ;;
+    *) echo "push forcé refusé : '$b' n'est pas une branche de l'orchestrateur" >&2; return 2 ;;
+  esac
+  is_protected_branch "$b" && { echo "push refusé : '$b' est protégée" >&2; return 2; }
+  git remote get-url "$PUSH_REMOTE" >/dev/null 2>&1 || return 3
+  git push --quiet --force-with-lease="refs/heads/$b" "$PUSH_REMOTE" "refs/heads/$b:refs/heads/$b" 2>&1
+}
 runner_pid() { # pid du runner de CE dépôt s'il tourne, vide sinon
   local p; p="$(cat "$STATE_DIR/runner.pid" 2>/dev/null)"
   [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null && echo "$p"
@@ -268,6 +303,15 @@ pr_platform_init() {
     *github*) command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 && _PR_PLATFORM=github ;;
     *gitlab*) command -v glab >/dev/null 2>&1 && glab auth status >/dev/null 2>&1 && _PR_PLATFORM=gitlab ;;
   esac
+  # gh devine le dépôt d'après les remotes, et refuse de choisir quand il y en a
+  # plusieurs : on lui désigne celui du push, une fois pour toutes.
+  if [[ "$_PR_PLATFORM" == github && -z "${GH_REPO:-}" ]]; then
+    case "$url" in
+      *github.com[:/]*/*)
+        url="${url#*github.com[:/]}"; url="${url%.git}"
+        [[ "$url" == */* ]] && export GH_REPO="$url" ;;
+    esac
+  fi
   return 0
 }
 pr_platform() { pr_platform_init; echo "$_PR_PLATFORM"; }
@@ -294,6 +338,233 @@ pr_automerge() { # pr_automerge <url> — fusion auto une fois les checks/revues
     github) gh pr merge "$1" --auto --merge >/dev/null 2>&1 ;;
     *) return 1 ;;
   esac
+}
+pr_ready() { # pr_ready <url> — sort le PR de brouillon
+  case "$(pr_platform)" in
+    github) gh pr ready "$1" >/dev/null 2>&1 ;;
+    gitlab) glab mr update "${1##*/}" --ready >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+# Un commentaire sur le PR — ou, avec « review », une revue « comment » : GitHub
+# n'accepte ni approve ni request-changes de l'auteur du PR, qui est ici le
+# compte de l'orchestrateur ; le verdict passe donc par le statut de commit.
+pr_note() { # pr_note <url> <fichier> [review]
+  local body="$2.note"
+  head -c 60000 "$2" > "$body"
+  case "$(pr_platform)" in
+    github)
+      if [[ "${3:-}" == review ]]; then gh pr review "$1" --comment --body-file "$body" >/dev/null 2>&1
+      else gh pr comment "$1" --body-file "$body" >/dev/null 2>&1; fi ;;
+    gitlab) glab mr note "${1##*/}" -m "$(cat "$body")" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+# Statut de commit « agent-workflow/review » : la protection de branche peut
+# l'exiger, comme un check de CI.
+commit_status() { # commit_status <sha> success|failure|pending <description>
+  [[ "$(pr_platform)" == github ]] || return 0
+  gh api -X POST "repos/{owner}/{repo}/statuses/$1" -f state="$2" \
+    -f context="agent-workflow/review" -f description="$(printf '%s' "$3" | cut -c1-138)" >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------- tracker ---
+# Miroir GitHub de la queue locale : une vague = un jalon (milestone), une épopée
+# = une issue parente, un ticket = une sous-issue de son épopée, un PR par ticket.
+# La queue .agent/ reste la source de vérité : le miroir est idempotent et
+# best-effort — une panne GitHub ne fait jamais échouer une tâche.
+TK_DIR="$STATE_DIR/tracker"
+tracker_on() {
+  case "$(setting TRACKER tracker auto)" in off|none|no) return 1 ;; esac
+  [[ "$QUEUE_MODE" == local ]] || return 1
+  pr_platform_init
+  [[ "$_PR_PLATFORM" == github ]]
+}
+# Nom du plan dans les titres de jalons (deux plans dans un dépôt ne se mêlent pas).
+plan_name() {
+  local p; p="$(policy plan)"
+  [[ -z "$p" ]] && p="$(basename "$(policy spec_dir)" 2>/dev/null)"
+  [[ -z "$p" || "$p" == . ]] && p="$(basename "$(repo_root)")"
+  printf '%s' "$p" | tr -cd 'A-Za-z0-9._ -'
+}
+# Les tables markdown de .agent/ : l'en-tête nomme les colonnes. → TSV
+waves_table() { # wave slice source status
+  [[ -f "$WAVES" ]] || return 0
+  awk -F'|' '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    !/^[ \t]*\|/ { hdr = 0; next }
+    { n = 0; for (i = 2; i < NF; i++) c[++n] = trim($i) }
+    !hdr { delete col; for (i = 1; i <= n; i++) col[tolower(c[i])] = i; hdr = ("wave" in col); next }
+    c[1] ~ /^:?-+:?$/ { next }
+    { w = c[col["wave"]]; if (w !~ /^[0-9]+$/) next
+      printf "%s\t%s\t%s\t%s\n", w, c[col["slice"]], c[col["source"]], tolower(c[col["status"]]) }' "$WAVES"
+}
+wave_slice() { waves_table | awk -F'\t' -v w="$1" '$1 == w { print $2; exit }'; }
+epic_table() { # epic title wave covers
+  [[ -f "$EPICS" ]] || return 0
+  awk -F'|' '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    !/^[ \t]*\|/ { hdr = 0; next }
+    { n = 0; for (i = 2; i < NF; i++) c[++n] = trim($i) }
+    !hdr { delete col; for (i = 1; i <= n; i++) col[tolower(c[i])] = i; hdr = ("epic" in col); next }
+    c[1] ~ /^:?-+:?$/ { next }
+    { e = c[col["epic"]]; if (e == "") next
+      printf "%s\t%s\t%s\t%s\n", e, c[col["title"]], c[col["wave"]], c[col["covers"]] }' "$EPICS"
+}
+_tk_num_from_url() { grep -oE '/(issues|pull)/[0-9]+' | grep -oE '[0-9]+$' | tail -n1; }
+_tk_find() { # _tk_find <préfixe-de-titre> → numéro d'une issue existante (toutes, même fermées)
+  gh issue list --state all --limit 20 --search "\"$1\" in:title" --json number,title \
+    --jq ".[] | select(.title | startswith(\"$1\")) | .number" 2>/dev/null | head -n1
+}
+tk_labels() {
+  [[ -f "$TK_DIR/labels" ]] && return 0
+  mkdir -p "$TK_DIR"
+  gh label create "agent:task" --color 5319E7 --description "Ticket exécuté par la boucle agent-workflow" --force >/dev/null 2>&1
+  gh label create "epic" --color 3E4B9E --description "Épopée : ses tickets sont ses sous-issues" --force >/dev/null 2>&1
+  gh label create "risk:auto" --color 0E8A16 --description "Fait et fusionné sans humain" --force >/dev/null 2>&1
+  gh label create "risk:review" --color FBCA04 --description "Fait sans humain, sous relecteurs renforcés ; à regarder à la release" --force >/dev/null 2>&1
+  gh label create "risk:owner" --color B60205 --description "Irréversible ou hors dépôt : à faire par un humain" --force >/dev/null 2>&1
+  gh label create "status:running" --color 1D76DB --description "Un agent y travaille" --force >/dev/null 2>&1
+  gh label create "status:parked" --color D93F0B --description "Parqué : voir le dernier commentaire" --force >/dev/null 2>&1
+  touch "$TK_DIR/labels"
+}
+tk_milestone() { # tk_milestone <vague> → titre du jalon (créé au besoin)
+  local w="$1" c="$TK_DIR/milestone-$1" prefix title n
+  [[ -s "$c" ]] && { sed -n 2p "$c"; return 0; }
+  prefix="$(plan_name) · M$w"
+  title="$prefix — $(wave_slice "$w" | tr -d '"')"; [[ "$title" == *"— " ]] && title="$prefix"
+  n="$(gh api "repos/{owner}/{repo}/milestones?state=all&per_page=100" \
+        --jq ".[] | select(.title == \"$prefix\" or (.title | startswith(\"$prefix \"))) | \"\(.number)\t\(.title)\"" 2>/dev/null | head -n1)"
+  if [[ -n "$n" ]]; then title="${n#*"$TAB"}"; n="${n%%"$TAB"*}"
+  else
+    n="$(gh api "repos/{owner}/{repo}/milestones" -f title="$title" \
+          -f description="Vague $w du plan $(plan_name) — tickets exécutés par agent-workflow, release PR à la vérification." \
+          --jq .number 2>/dev/null)"
+  fi
+  [[ "$n" =~ ^[0-9]+$ ]] || return 1
+  mkdir -p "$TK_DIR"; printf '%s\n%s\n' "$n" "$title" > "$c"
+  echo "$title"
+}
+tk_issue_dbid() { gh api "repos/{owner}/{repo}/issues/$1" --jq .id 2>/dev/null; }
+tk_epic() { # tk_epic <E> → numéro de l'issue d'épopée (créée au besoin)
+  local e="$1" c="$TK_DIR/epic-$1" row title w covers ms n body
+  [[ -s "$c" ]] && { cat "$c"; return 0; }
+  row="$(epic_table | awk -F'\t' -v e="$e" '$1 == e { print; exit }')"
+  [[ -z "$row" ]] && return 1
+  IFS="$US" read -r _ title w covers <<<"$(printf '%s' "$row" | as_us)"
+  n="$(_tk_find "[$e] ")"
+  if [[ -z "$n" ]]; then
+    body="$TK_DIR/epic-$e.md"
+    { echo "> 🤖 Épopée tenue par la boucle agent-workflow — source : \`$EPICS\`."
+      echo
+      echo "**$title**"
+      [[ -n "$covers" ]] && echo "- Couvre : $covers"
+      [[ -n "$(policy spec_dir)" ]] && echo "- Spécifications : \`$(policy spec_dir)/\`"
+      echo
+      echo "Ses tickets sont ses sous-issues ; elle se ferme quand le dernier est fusionné."
+    } > "$body"
+    ms=""; [[ "$w" =~ ^[0-9]+$ ]] && ms="$(tk_milestone "$w")"
+    n="$(gh issue create --title "[$e] $title" --label epic --body-file "$body" ${ms:+--milestone "$ms"} 2>/dev/null | _tk_num_from_url)"
+  fi
+  [[ "$n" =~ ^[0-9]+$ ]] || return 1
+  mkdir -p "$TK_DIR"; echo "$n" > "$c"; echo "$n"
+}
+tk_task_body() { # tk_task_body <fichier> <n-épopée>
+  local f="$1" v
+  echo "> 🤖 Ticket exécuté par la boucle agent-workflow — source : \`$f\` (fait foi)."
+  echo
+  echo "| | |"; echo "|---|---|"
+  echo "| Risque | \`$(fm "$f" risk)\` |"
+  [[ -n "$2" ]] && echo "| Épopée | #$2 |"
+  v="$(fm "$f" deps)"; [[ -n "$v" && "$v" != - ]] && echo "| Dépend de | $v |"
+  v="$(fm "$f" gate)"; [[ -n "$v" ]] && echo "| Gate | \`$(printf '%s' "$v" | sed 's/|/\\|/g')\` |"
+  v="$(fm "$f" verify)"; [[ -n "$v" && "$v" != - ]] && echo "| Vérif. e2e | $(printf '%s' "$v" | sed 's/|/\\|/g') |"
+  v="$(fm "$f" covers)"; [[ -n "$v" && "$v" != - ]] && echo "| Couvre | $v |"
+  v="$(fm "$f" ref)"; [[ -n "$v" && "$v" != - ]] && echo "| Maquette | \`$v\` |"
+  v="$(fm "$f" decisions)"; [[ -n "$v" && "$v" != - ]] && echo "| Décisions | $v |"
+  echo
+  awk 'NR == 1 && /^---$/ { fm = 1; next } fm && /^---$/ { fm = 0; next } !fm' "$f"
+}
+tk_task() { # tk_task <id> <fichier> → numéro de l'issue du ticket (créée au besoin)
+  local id="$1" f="$2" c="$STATE_DIR/tasks/num-$1" n ep="" epn="" ms="" w risk dbid
+  [[ -s "$c" ]] && { cat "$c"; return 0; }
+  n="$(_tk_find "[$id] ")"
+  if [[ -z "$n" ]]; then
+    w="$(fm "$f" wave)"; risk="$(fm "$f" risk)"; ep="$(fm "$f" epic)"
+    [[ -n "$ep" && "$ep" != - ]] && epn="$(tk_epic "$ep")"
+    ms="$(tk_milestone "${w:-1}")"
+    tk_task_body "$f" "$epn" > "$TK_DIR/task-$id.md"
+    n="$(gh issue create --title "[$id] $(fm "$f" title)" --label "agent:task" --label "risk:${risk:-auto}" \
+          --body-file "$TK_DIR/task-$id.md" ${ms:+--milestone "$ms"} \
+          $( [[ "$risk" == owner ]] && echo "--assignee @me" ) 2>/dev/null | _tk_num_from_url)"
+    [[ "$n" =~ ^[0-9]+$ ]] || return 1
+    if [[ -n "$epn" ]] && dbid="$(tk_issue_dbid "$n")" && [[ -n "$dbid" ]]; then
+      gh api -X POST "repos/{owner}/{repo}/issues/$epn/sub_issues" -F sub_issue_id="$dbid" >/dev/null 2>&1
+    fi
+  fi
+  [[ "$n" =~ ^[0-9]+$ ]] || return 1
+  mkdir -p "$STATE_DIR/tasks"; echo "$n" > "$c"; echo "$n"
+}
+# Publie ce qui manque : étiquettes, jalons des vagues en file, épopées, tickets.
+tk_sync() { # → nombre de tickets publiés sur stdout
+  tracker_on || return 0
+  local t id risk f n new=0
+  mkdir -p "$TK_DIR"; tk_labels
+  while IFS="$US" read -r t id risk _ _ f; do
+    [[ "$t" == T && -n "$id" ]] || continue
+    [[ -s "$STATE_DIR/tasks/num-$id" ]] && continue
+    if n="$(tk_task "$id" "$f")"; then
+      new=$(( new + 1 ))
+      [[ "$(status_of "$id")" == done ]] && gh issue close "$n" >/dev/null 2>&1
+    fi
+  done < <(task_table | as_us)
+  echo "$new"
+}
+# Le cycle de vie d'un ticket, vu de GitHub.
+tk_event() { # tk_event <id> start|park|done [texte]
+  tracker_on || return 0
+  local n; n="$(cat "$STATE_DIR/tasks/num-$1" 2>/dev/null)"; [[ -n "$n" ]] || return 0
+  case "$2" in
+    start) gh issue edit "$n" --add-label status:running --remove-label status:parked >/dev/null 2>&1 ;;
+    park)  gh issue edit "$n" --add-label status:parked --remove-label status:running >/dev/null 2>&1
+           gh issue comment "$n" --body "⏸ **Parqué** — ${3:-}" >/dev/null 2>&1 ;;
+    done)  gh issue edit "$n" --remove-label status:running >/dev/null 2>&1
+           gh issue close "$n" --comment "✅ ${3:-Fusionné.}" >/dev/null 2>&1
+           tk_epic_maybe_close "$1" ;;
+  esac
+  return 0
+}
+tk_epic_maybe_close() { # ferme l'épopée du ticket quand tous ses tickets sont faits
+  local f ep n t id _f left=0
+  f="$(task_file "$1")"; ep="$(fm "$f" epic)"; [[ -n "$ep" && "$ep" != - ]] || return 0
+  n="$(cat "$TK_DIR/epic-$ep" 2>/dev/null)"; [[ -n "$n" ]] || return 0
+  while IFS="$US" read -r t id _ _ _ _f; do
+    [[ "$t" == T && "$(fm "$_f" epic)" == "$ep" && "$(status_of "$id")" != done ]] && left=$(( left + 1 ))
+  done < <(task_table | as_us)
+  # Des vagues planifiées peuvent encore lui ajouter des tickets.
+  (( left == 0 )) && [[ -z "$(waves_table | awk -F'\t' '$4 == "planned"')" ]] \
+    && gh issue close "$n" --comment "✅ Tous les tickets de l'épopée sont fusionnés." >/dev/null 2>&1
+  return 0
+}
+tk_wave_done() { # tk_wave_done <vague> — ferme le jalon
+  tracker_on || return 0
+  local n; n="$(sed -n 1p "$TK_DIR/milestone-$1" 2>/dev/null)"; [[ -n "$n" ]] || return 0
+  gh api -X PATCH "repos/{owner}/{repo}/milestones/$n" -f state=closed >/dev/null 2>&1
+  return 0
+}
+
+fr_ids() { grep -oE '(^|[^A-Za-z0-9])FR-[0-9]+' | grep -oE 'FR-[0-9]+' | sort -u; }
+# Traçabilité : chaque exigence FR-n du PRD est couverte par un ticket (covers:)
+# ou planifiée dans une vague (colonne source de WAVES.md). → les orphelines
+fr_uncovered() {
+  local prd spec ids c
+  spec="$(policy spec_dir)"; prd="$spec/prd.md"
+  [[ -n "$spec" && -f "$prd" ]] || return 0
+  ids="$(fr_ids < "$prd")"
+  [[ -z "$ids" ]] && return 0
+  c="$( { task_files | while read -r f; do fm "$f" covers; done; waves_table | cut -f3; epic_table | cut -f4; } \
+        | fr_ids)"
+  comm -23 <(printf '%s\n' "$ids") <(printf '%s\n' "$c") | tr '\n' ' '
 }
 
 # -------------------------------------------------------------- worktrees ---
@@ -360,7 +631,7 @@ pf() { # pf ok|warn|fail <message>
 }
 preflight() {
   PF_FAIL=0; PF_WARN=0
-  local mode="${PF_MODE:-run}" b n line kind msg t id risk gate f unres br dirty wtr plat
+  local mode="${PF_MODE:-run}" b n line kind msg t id risk gate f unres br dirty wtr plat r
   local tasks_tsv; tasks_tsv="$(task_table)"
 
   echo "${c_b}Outils${c_0}"
@@ -388,12 +659,20 @@ preflight() {
     github) if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then pf ok "gh authentifié"; else pf fail "QUEUE_MODE=github : gh absent ou non authentifié"; fi ;;
     gitlab) if command -v glab >/dev/null && glab auth status >/dev/null 2>&1; then pf ok "glab authentifié"; else pf fail "QUEUE_MODE=gitlab : glab absent ou non authentifié"; fi ;;
   esac
-  b="$(setting PR_MODE pr_mode stacked)"
+  b="$(pr_mode)"
+  pr_platform_init; plat="$_PR_PLATFORM"
   if [[ "$b" != off ]]; then
-    pr_platform_init; plat="$_PR_PLATFORM"
     if [[ "$plat" == none ]]; then pf warn "pr_mode=$b mais remote '$PUSH_REMOTE' sans gh/glab authentifié — aucun PR ne sera ouvert"
-    else pf ok "PR via $plat (pr_mode=$b)"; fi
+    else pf ok "PR via $plat (pr_mode=$b : $( [[ "$b" == ticket ]] && echo 'un PR par ticket + une release par jalon' || echo 'une release par jalon' ))"; fi
   fi
+  b="$(setting TRACKER tracker auto)"
+  if tracker_on; then pf ok "tickets publiés sur GitHub : jalons, épopées, sous-issues (tracker=$b)"
+  elif [[ "$b" == github ]]; then pf warn "tracker=github mais gh non authentifié, remote non GitHub ou QUEUE_MODE≠local — rien ne sera publié"
+  fi
+  b=""
+  for n in developer reviewer qa planner; do [[ -f "$AGENTS_DIR/$n.md" ]] || b="$b $n"; done
+  if [[ -n "$b" ]]; then pf warn "rôles introuvables dans $AGENTS_DIR :$b — ces agents tourneront sans leur fiche"
+  else pf ok "rôles de l'équipe : $AGENTS_DIR"; fi
 
   echo "${c_b}Dépôt${c_0}"
   if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then pf fail "pas dans un dépôt git"
@@ -488,9 +767,19 @@ preflight() {
     if [[ -z "$steps" ]]; then pf warn "aucun gate d'intégration (integration_build/test/smoke) — pas de vérification inter-vagues, donc pas d'enchaînement automatique"
     elif [[ "$steps" != *smoke* ]]; then pf warn "gate d'intégration sans smoke :$steps — la tranche verticale n'est pas exercée de bout en bout"
     else pf ok "gate d'intégration :$steps"; fi
-    b="$(setting PR_MODE pr_mode stacked)"
-    case "$b" in off|final|stacked) ;; *) pf warn "pr_mode '$b' inconnu (off|final|stacked)" ;; esac
-    is_on "$(setting AUTO_MERGE auto_merge off)" && pf ok "auto-merge activé — la porte 2 reste la revue requise par la protection de branche"
+    b="$(setting PR_MODE pr_mode ticket)"
+    case "$b" in off|release|ticket|final|stacked) ;; *) pf warn "pr_mode '$b' inconnu (off|release|ticket) — ticket retenu" ;; esac
+    is_on "$(setting AUTO_MERGE auto_merge off)" && pf ok "auto-merge des releases activé — fusion dès que la protection de branche est satisfaite"
+    b="$(fr_uncovered)"
+    [[ -n "${b// /}" ]] && pf warn "exigences du PRD couvertes par aucun ticket ni aucune vague : $b"
+    b=""
+    for f in $(queue_files); do
+      r="$(fm "$f" ref)"; [[ -z "$r" || "$r" == - ]] && continue
+      for r in $(printf '%s' "$r" | tr ',' ' '); do
+        [[ -e "${r%%#*}" ]] || b="$b $(basename "$f" .md):${r%%#*}"
+      done
+    done
+    [[ -n "$b" ]] && pf warn "ref: introuvable dans le dépôt (le ticket n'aura pas sa maquette) :$b"
   fi
   if [[ -f "$WAVES" ]]; then
     b="$(grep -cE '^\|[^|]*\|.*\|[[:space:]]*planned[[:space:]]*\|' "$WAVES" || true)"
@@ -506,46 +795,71 @@ preflight() {
   return 0
 }
 
-# ------------------------------------------------------------ porte finale ---
-# Le corps du PR final : tout ce que l'humain doit juger, et rien d'autre.
-final_pr_body() { # final_pr_body <ligne-statut-gate-intégration>
-  local t id risk f st pr rv vf ttl cost n sens
+# ------------------------------------------------------------- releases ---
+# Le corps d'un PR de release : tout ce que l'humain doit juger, et rien d'autre.
+# Avec une vague : le jalon M<vague> seul (PR de release ouvert à sa vérification).
+final_pr_body() { # final_pr_body <ligne-statut-gate-intégration> [vague]
+  local W="${2:-}" t id risk wave f st pr rv vf ttl cost n sens num prev w2 u
   cost="$(cat "$STATE_DIR/cost_usd" 2>/dev/null || echo '?')"
-  echo "## Porte 2 — revue finale"
+  if [[ -n "$W" ]]; then
+    u="$(wave_slice "$W")"
+    echo "## Release M$W${u:+ — $u}"
+    echo
+    echo "Jalon **M$W** du plan \`$(plan_name)\`, vérifié de bout en bout. Ce PR est"
+    echo "**ta porte** pour ce jalon. Tout ce qui suit a déjà passé sans humain : gate"
+    echo "shell, revue par l'agent relecteur sur chaque PR de ticket, QA de bout en bout"
+    echo "quand le ticket la déclare, gate d'intégration. La boucle n'attend pas ce"
+    echo "merge : elle continue sur le jalon suivant."
+    prev=""
+    for u in "$STATE_DIR"/pr/_release-*; do
+      [[ -f "$u" ]] || continue
+      w2="${u##*_release-}"; [[ "$w2" =~ ^[0-9]+$ ]] && (( w2 < W )) && prev="$prev M$w2 ($(cat "$u"))"
+    done
+    if [[ -n "$prev" ]]; then
+      echo
+      echo "Contient aussi, s'ils ne sont pas encore fusionnés :$prev — fusionne-les"
+      echo "dans l'ordre, ou celui-ci seul : il les englobe."
+    fi
+  else
+    echo "## Release — revue finale"
+    echo
+    echo "Tout ce qui suit a déjà passé sans humain : gate shell, agent relecteur,"
+    echo "QA de bout en bout quand le ticket la déclare, gate d'intégration."
+  fi
   echo
-  echo "Ce PR est la **seconde et dernière porte humaine** du run. La première :"
-  echo "\`$(policy decision_gate 'non consignée')\`."
-  echo "Tout ce qui suit a déjà passé, sans humain : gate shell, sceptique(s),"
-  echo "vérification de bout en bout quand la tâche la déclare, gate d'intégration."
-  echo
+  echo "- **Porte 1 :** \`$(policy decision_gate 'non consignée')\`"
   echo "- **Gate d'intégration :** $1"
-  echo "- **Coût agents :** \$$cost"
+  echo "- **Coût agents (cumulé) :** \$$cost"
+  [[ -n "$(policy spec_dir)" ]] && echo "- **Spécifications :** \`$(policy spec_dir)/\`"
   echo
-  echo "### Tâches intégrées"
+  echo "### Tickets fusionnés"
   echo
-  echo "| id | titre | risque | sceptiques | vérif. e2e | PR |"
+  echo "| ticket | titre | risque | relecture | QA e2e | PR |"
   echo "|---|---|---|---|---|---|"
   n=0
-  while IFS="$US" read -r t id risk _ _ f; do
+  while IFS="$US" read -r t id risk wave _ f; do
     [[ "$t" == T && "$(status_of "$id")" == done && "$risk" != owner ]] || continue
+    [[ -z "$W" || "${wave:-1}" == "$W" ]] || continue
     n=$(( n + 1 ))
+    num="$(issue_num_of "$id")"
     rv="$(cat "$STATE_DIR/review/$id" 2>/dev/null || echo '—')"
     vf="$(cat "$STATE_DIR/verify/$id" 2>/dev/null || echo '—')"
     pr="$(cat "$STATE_DIR/pr/$id" 2>/dev/null)"
-    echo "| $id | $(fm "$f" title | tr '|' '/') | $risk | $rv | $vf | ${pr:-—} |"
+    echo "| ${num:+#$num }$id | $(fm "$f" title | sed 's/|/\\|/g') | $risk | $rv | $vf | ${pr:-—} |"
   done < <(task_table | as_us)
-  (( n == 0 )) && echo "| — | aucune | | | | |"
+  (( n == 0 )) && echo "| — | aucun | | | | |"
   echo
   ttl=""
-  while IFS="$US" read -r t id risk _ _ f; do
+  while IFS="$US" read -r t id risk wave _ f; do
     [[ "$t" == T && "$risk" == review && "$(status_of "$id")" == done ]] || continue
+    [[ -z "$W" || "${wave:-1}" == "$W" ]] || continue
     sens="$(fm "$f" sensitive)"
     ttl="$ttl
 - **$id** — $(fm "$f" title)${sens:+ _(sensible : ${sens})_}"
   done < <(task_table | as_us)
   if [[ -n "$ttl" ]]; then
     echo "### ⚠ À regarder de près (risk: review)"
-    echo "Faites sans humain sous sceptiques renforcés ; c'est ici qu'elles se valident.$ttl"
+    echo "Faits sans humain sous relecteurs renforcés ; c'est ici qu'ils se valident.$ttl"
     echo
   fi
   if [[ -n "$(dec_table | awk -F'\t' '$2 != "answered"')" ]]; then
@@ -565,37 +879,42 @@ final_pr_body() { # final_pr_body <ligne-statut-gate-intégration>
     fi
   fi
   ttl=""
-  for f in "$STATE_DIR"/verify/*; do
-    [[ -f "$f" ]] || continue
-    st="$(cat "$f")"
+  while IFS="$US" read -r t id risk wave _ f; do
+    [[ "$t" == T ]] || continue
+    [[ -z "$W" || "${wave:-1}" == "$W" ]] || continue
+    st="$(cat "$STATE_DIR/verify/$id" 2>/dev/null)"
     [[ "$st" == BLOCKED* ]] && ttl="$ttl
-- **$(basename "$f")** — $st"
-  done
+- **$id** — $st"
+  done < <(task_table | as_us)
   if [[ -n "$ttl" ]]; then
-    echo "### Vérification de bout en bout impossible pendant le run"
-    echo "Gate et sceptiques verts, mais le comportement n'a pas pu être exercé ici.$ttl"
+    echo "### QA de bout en bout impossible pendant le run"
+    echo "Gate et relecture verts, mais le comportement n'a pas pu être exercé ici.$ttl"
     echo
   fi
   ttl=""
-  while IFS="$US" read -r t id risk _ _ f; do
+  while IFS="$US" read -r t id risk wave _ f; do
     [[ "$t" == T && "$risk" == owner && "$(status_of "$id")" != done ]] || continue
+    [[ -z "$W" || "${wave:-1}" == "$W" ]] || continue
+    num="$(issue_num_of "$id")"
     ttl="$ttl
-- [ ] **$id** — $(fm "$f" title) — \`$f\`"
+- [ ] ${num:+#$num }**$id** — $(fm "$f" title) — \`$f\`"
   done < <(task_table | as_us)
   if [[ -n "$ttl" ]]; then
-    echo "### À faire par toi (owner — irréversible ou hors dépôt)"
+    echo "### À faire par toi après le merge (owner — irréversible ou hors dépôt)"
     echo "Jamais exécuté par la boucle. Les commandes exactes sont dans chaque fiche.$ttl"
     echo
   fi
   ttl=""
-  while IFS="$US" read -r t id _ _ _ f; do
+  while IFS="$US" read -r t id _ wave _ f; do
     [[ "$t" == T && "$(status_of "$id")" == blocked ]] || continue
+    [[ -z "$W" || "${wave:-1}" == "$W" ]] || continue
     ttl="$ttl
 - **$id** — $(fm "$f" title) → branche \`parked/$id\`"
   done < <(task_table | as_us)
   if [[ -n "$ttl" ]]; then
-    echo "### Parquées — NON incluses"
+    echo "### Parqués — NON inclus"
     echo "$ttl"
     echo
   fi
 }
+issue_num_of() { cat "$STATE_DIR/tasks/num-$1" 2>/dev/null; }

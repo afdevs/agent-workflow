@@ -97,13 +97,13 @@ explicitly, in the decision batch, per task — record the relaxation in
 
 | Class | Who executes | When a human looks |
 |---|---|---|
-| `auto` | the loop | gate 2 (the final PR), like everything else |
-| `review` | the loop, under `skeptics_review` skeptics (default 2; `sensitive:` raises it to `skeptics_sensitive`) | gate 2 — flagged in its own section of the final PR |
-| `owner` | the human, never the loop | gate 2 — a checklist in the final PR, done after merge |
+| `auto` | the loop | gate 2 (the milestone's release PR), like everything else |
+| `review` | the loop, under `skeptics_review` skeptics (default 2; `sensitive:` raises it to `skeptics_sensitive`) | gate 2 — flagged in its own section of the release PR |
+| `owner` | the human, never the loop | gate 2 — a checklist in the release PR and an issue assigned to the owner, done after merge |
 
 `review` no longer parks work for a human mid-run; the extra scrutiny is
 mechanical (more skeptics, different lenses) and the human judgment is
-concentrated at the final PR. `owner` tasks are **leaves**: no runnable task
+concentrated at the release PRs. `owner` tasks are **leaves**: no runnable task
 may depend on one — if work truly needs an owner step first (a secret
 provisioned, a live migration applied), that work belongs to a later triage,
 after gate 2.
