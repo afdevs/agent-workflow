@@ -1,0 +1,4 @@
+#!/bin/bash
+# STUB of the GitHub CLI: records calls, answers what the runner needs.
+echo "gh $*" | tr '\n' ' ' >> "$STUB_LOG.gh"; echo >> "$STUB_LOG.gh"
+case "$1 $2" in "pr create") echo "https://github.com/acme/app/pull/$RANDOM" ;; esac; exit 0

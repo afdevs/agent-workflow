@@ -720,6 +720,9 @@ preflight() {
   if [[ "$b" != off ]]; then
     if [[ "$plat" == none ]]; then pf warn "pr_mode=$b mais remote '$PUSH_REMOTE' sans gh/glab authentifié — aucun PR ne sera ouvert"
     else pf ok "PR via $plat (pr_mode=$b : $( [[ "$b" == ticket ]] && echo 'un PR par ticket + une release par jalon' || echo 'une release par jalon' ))"; fi
+    if [[ "$plat" == github && "$(gh api 'repos/{owner}/{repo}' --jq .allow_merge_commit 2>/dev/null)" == false ]]; then
+      pf warn "le dépôt GitHub interdit les merge commits — une release fusionnée en squash met la suivante en conflit (Settings → Pull Requests → Allow merge commits)"
+    fi
   fi
   b="$(setting TRACKER tracker auto)"
   if tracker_on; then pf ok "tickets publiés sur GitHub : jalons, épopées, sous-issues (tracker=$b)"
@@ -882,6 +885,8 @@ final_pr_body() { # final_pr_body <ligne-statut-gate-intégration> [vague]
     echo "QA de bout en bout quand le ticket la déclare, gate d'intégration."
   fi
   echo
+  echo "- **Fusion :** « Create a merge commit », pas « Squash » ni « Rebase » : les jalons"
+  echo "  suivants repartent de ces commits, un squash les ferait entrer en conflit avec le tronc."
   echo "- **Porte 1 :** \`$(policy decision_gate 'non consignée')\`"
   echo "- **Gate d'intégration :** $1"
   [[ -n "$(policy spec_dir)" ]] && echo "- **Spécifications :** \`$(policy spec_dir)/\`"

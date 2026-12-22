@@ -55,12 +55,15 @@ MODE=run
 [[ "${1:-}" == plan ]] && { MODE=plan; shift; }
 
 QUEUE_MODE="${QUEUE_MODE:-local}"   # local | github | gitlab
+export AGENT_RUN_DIR="$PWD/${STATE_DIR:-.agent/run}"   # état partagé, lisible depuis un worktree de ticket (ratchet)
 export PYTHONDONTWRITEBYTECODE=1    # pas de __pycache__ semé par les agents et les gates
 QUEUE_DIR="${QUEUE_DIR:-.agent/queue}"
 STATE_DIR="${STATE_DIR:-.agent/run}"
 INBOX="${INBOX:-.agent/HUMAN-INBOX.md}"
 # shellcheck source=lib/common.sh
 source "$HERE/lib/common.sh"
+# shellcheck source=lib/guards.sh
+source "$HERE/lib/guards.sh"
 
 MODEL="${MODEL:-sonnet}"                   # tickets courants : rapide
 BEST_MODEL="${BEST_MODEL:-opus}"           # là où la qualité paie : planification, tickets
@@ -211,19 +214,15 @@ load_tasks() {
 issue_num() { cat "$STATE_DIR/tasks/num-$1" 2>/dev/null || true; }
 
 report_parked() { # report_parked <id> <reason> — inbox entry already written
-  local n tail_log; n="$(issue_num "$1")"
-  tail_log="$(tail -n 15 "$OUT_ERR" 2>/dev/null)"
+  local n body; n="$(issue_num "$1")"
+  [[ -n "$n" ]] || return 0
+  # printf, jamais de backticks entre guillemets doubles : ils exécuteraient le log.
+  body="$(printf '⏸ Parked: %s\n```\n%s\n```' "$2" "$(tail -n 15 "$OUT_ERR" 2>/dev/null)")"
   case "$QUEUE_MODE" in
-    github) [[ -n "$n" ]] && { gh issue edit "$n" --add-label agent-parked >/dev/null 2>&1
-              gh issue comment "$n" --body "⏸ Parked: $2
-\\`\\`\\`
-$tail_log
-\\`\\`\\`" >/dev/null; } ;;
-    gitlab) [[ -n "$n" ]] && { glab issue update "$n" --label agent-parked >/dev/null 2>&1
-              glab issue note "$n" -m "⏸ Parked: $2
-\\`\\`\\`
-$tail_log
-\\`\\`\\`" >/dev/null; } ;;
+    github) gh issue edit "$n" --add-label agent-parked >/dev/null 2>&1
+            gh issue comment "$n" --body "$body" >/dev/null ;;
+    gitlab) glab issue update "$n" --label agent-parked >/dev/null 2>&1
+            glab issue note "$n" -m "$body" >/dev/null ;;
   esac
 }
 
@@ -234,21 +233,49 @@ $tail_log
 # Chercher le simple mot "rate limit" là-dedans transformait toute sortie non
 # nulle — run planté, --max-turns épuisé — en fausse limite d'usage : sommeil
 # inutile puis re-course complète, facturée et non décomptée des tentatives.
-# On détecte donc l'ÉTAT de la limite, jamais le mot.
+# On détecte donc l'ÉTAT de la limite, jamais le mot — et le texte n'est cherché
+# que dans ce que le CLI dit lui-même (cli_signal), jamais dans la transcription :
+# un agent qui code un rate limiter y écrit « 429 Too Many Requests ».
+# cli_signal <json> <err> <rc> — le message d'erreur du CLI, et les rate_limit_event.
+cli_signal() {
+  local last
+  grep '"type":"rate_limit_event"' "$1" 2>/dev/null
+  last="$(grep '"type":"result"' "$1" 2>/dev/null | tail -n1)"
+  if (( HAS_JQ )); then
+    printf '%s\n' "$last" | jq -r 'select(.is_error == true)
+      | "api_error_status: \(.api_error_status // "-")", (.result // empty), ((.errors // [])[] | tostring)' 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "$last" | python3 -c '
+import json,sys
+try: d=json.loads(sys.stdin.read())
+except Exception: sys.exit()
+if d.get("is_error") is True:
+    print("api_error_status:", d.get("api_error_status") or "-")
+    print(d.get("result") or "")
+    for e in d.get("errors") or []: print(e)' 2>/dev/null
+  fi
+  if (( $3 != 0 )); then grep -v '^[[:space:]]*{' "$1" 2>/dev/null; cat "$2" 2>/dev/null; fi
+  return 0
+}
+is_auth_failure() { # is_auth_failure <signal>
+  # (pas de grep -q après un tube : sous pipefail, son arrêt anticipé vaudrait échec)
+  grep -v '^{' <<<"$1" | grep -iE 'api_error_status: 401|Not logged in|Please run /login|OAuth token (has )?expired|authentication_error|Invalid API key' >/dev/null
+}
 RL_EVENT=""      # rate_limit_info fautif repéré par is_rate_limited, s'il y en a
 is_rate_limited() {
   local blob="$1" ev st
   RL_EVENT=""
-  # 1. signal structuré : un rate_limit_info dont le status n'est pas "allowed"
+  # 1. signal structuré : un rate_limit_info dont le status n'est ni "allowed"
+  #    ni "allowed_warning" (« bientôt la limite » : les appels passent encore)
   while IFS= read -r ev; do
     st=$(grep -oE '"status"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$ev" \
          | head -n1 | grep -oE '"[^"]*"$' | tr -d '"')
-    if [[ -n "$st" && "$st" != "allowed" ]]; then RL_EVENT="$ev"; return 0; fi
+    if [[ -n "$st" && "$st" != allowed* ]]; then RL_EVENT="$ev"; return 0; fi
   done < <(grep -oE '"rate_limit_info"[[:space:]]*:[[:space:]]*\{[^}]*\}' <<<"$blob")
   # 2. message en clair du CLI / de l'API. Volontairement PAS "rate.?limit" :
   #    ce motif matche "rateLimitType", présent dans tout flux sain.
-  grep -qiE "usage limit reached|session limit reached|weekly limit reached|\
-limit will reset|too many requests|\"(status|code)\"[[:space:]]*:[[:space:]]*429" <<<"$blob"
+  grep -v '^{' <<<"$blob" | grep -iE "(usage|session|weekly) limit reached|hit your ([a-z0-9-]+ )?limit|\
+limit will reset|too many requests|api_error_status: 429" >/dev/null
 }
 seconds_until_reset() {
   local blob="${RL_EVENT:-$1}" stamp target now epoch
@@ -377,17 +404,17 @@ run_agent() {
     [[ -f "$STATE_DIR/auth_failed" ]] && return 77
     left="$(rl_left)"; (( left > 0 )) && sleep_until "$left"
     ln -sfn "$PWD/$json" "$STATE_DIR/last.json" 2>/dev/null
-    ( cd "$cwd" && run_to "$tmo" claude -p "$prompt" \
+    ( cd "$cwd" && block_agent_push && run_to "$tmo" claude -p "$prompt" \
         --model "$model" --output-format stream-json --verbose \
         ${sys:+--append-system-prompt} ${sys:+"$sys"} \
         --allowedTools "$tools" --disallowedTools "$dis" \
         --max-turns "$turns" ) </dev/null >"$json" 2>"$err"
     rc=$?
     LAST_JSON="$json"; LAST_ERR="$err"; OUT_JSON="$json"; OUT_ERR="$err"; LAST_TURNS="$turns"
-    combined="$(cat "$json" "$err" 2>/dev/null)"
+    combined="$(cli_signal "$json" "$err" "$rc")"
     # Connexion perdue (session expirée la nuit…) : rien à corriger dans le
     # ticket — on arrête tout proprement, sans consommer de tentative.
-    if grep -qiE 'Not logged in|Please run /login|OAuth token (has )?expired|authentication_error|Invalid API key' <<<"$combined"; then
+    if is_auth_failure "$combined"; then
       touch "$STATE_DIR/auth_failed"
       log "✘ connexion Claude perdue ($name) — reconnecte le profil ${CLAUDE_CONFIG_DIR:-par défaut} (claude puis /login), puis agent run"
       return 77
@@ -443,19 +470,20 @@ run_gate() { # run_gate <dir> <gate> <log>
 # Après un gate, le worktree revient exactement à HEAD : le travail de l'agent
 # est déjà commité, tout le reste (couverture, snapshots, formatage) est du
 # produit de gate — ni à commiter, ni à reprocher au relecteur suivant.
-settle_wt() { git -C "$1" reset -q --hard HEAD; git -C "$1" clean -qfd -e "$STATE_DIR"; }
+settle_wt() { git -C "$1" reset -q --hard HEAD; git -C "$1" clean -qfd -e "$STATE_DIR" "${ENV_KEEP[@]}"; }
 # Un relecteur observe, il ne corrige pas : tout ce qu'il a changé est annulé.
 restore_wt() { # restore_wt <wt> <sha-avant> <qui>
   local wt="$1" pre="$2"
   if [[ "$(git -C "$wt" rev-parse HEAD)" == "$pre" ]] \
-     && [[ -z "$(git -C "$wt" status --porcelain --untracked-files=normal)" ]]; then return 0; fi
+     && [[ -z "$(git -C "$wt" status --porcelain --untracked-files=normal -- . "${ENV_EXCLUDES[@]}")" ]]; then return 0; fi
   log "⚠ $3 a laissé des modifications dans le worktree — annulées (un relecteur ne corrige pas)"
-  git -C "$wt" reset -q --hard "$pre" && git -C "$wt" clean -qfd -e "$STATE_DIR"
+  git -C "$wt" reset -q --hard "$pre" && git -C "$wt" clean -qfd -e "$STATE_DIR" "${ENV_KEEP[@]}"
 }
 # L'agent a oublié de commiter : ne rien perdre, et que le sceptique le voie.
 # Ce qu'un agent laisse en vrac est commité — sauf les caches et produits de
 # build qu'un test ou une commande ont créés (le dépôt n'a pas toujours le
-# .gitignore qui les écarterait) : ils n'ont rien à faire sur la branche.
+# .gitignore qui les écarterait) : ils n'ont rien à faire sur la branche. Ni les
+# .env locaux : ils restent dans le worktree, jamais commités ni poussés.
 LEFTOVER_EXCLUDES=(
   ':(exclude,glob)**/__pycache__/**' ':(exclude,glob)**/*.pyc' ':(exclude,glob)**/.pytest_cache/**'
   ':(exclude,glob)**/.mypy_cache/**' ':(exclude,glob)**/.ruff_cache/**' ':(exclude,glob)**/node_modules/**'
@@ -464,7 +492,7 @@ LEFTOVER_EXCLUDES=(
 )
 commit_leftovers() { # commit_leftovers <wt> <id> <log-erreur>
   [[ -n "$(git -C "$1" status --porcelain --untracked-files=normal)" ]] || return 0
-  git -C "$1" add -A -- . "${LEFTOVER_EXCLUDES[@]}" >/dev/null 2>&1
+  git -C "$1" add -A -- . "${LEFTOVER_EXCLUDES[@]}" "${ENV_EXCLUDES[@]}" >/dev/null 2>&1
   git -C "$1" diff --cached --quiet && return 0      # rien que des caches : rien à commiter
   if git -C "$1" commit -q -m "wip($2): changements laissés non commités par l'agent" >"$3" 2>&1; then
     log "changements non commités par l'agent → commit wip"; return 0
@@ -804,7 +832,7 @@ verify_e2e() { # verify_e2e <id> <task-rel> <wt> <scénario> <tour>
 worker() { # worker <id> <task> <wt>
   local id="$1" task="$2" wt="$3"
   local br gate scen base trel dec notes phase attempt rounds=0 rc findings="" kind="" glog cerr committed
-  local t0 m
+  local t0 m leak=0
   LOG_TAG="$id"; RUN_DIR="$STATE_DIR/logs/$id"; mkdir -p "$RUN_DIR" "$wt/$STATE_DIR" "$STATE_DIR/timing"
   TIMING_FILE="$STATE_DIR/timing/$id"
   br="$(task_branch "$id")"; gate="$(fm "$task" gate)"; scen="$(fm "$task" verify)"
@@ -869,6 +897,9 @@ decision, write a DECISION-NEEDED line in $PROGRESS and finish your own task."
         # crash ne consomme rien.
         attempt=$(( attempt + 1 ))
         if (( attempt > MAX_ATTEMPTS )); then
+          if (( leak )); then
+            result "$id" park "secret dans le diff après $MAX_ATTEMPTS tentatives — cette tentative n'a pas été poussée ; fichiers en cause : $RUN_DIR/gate-*.log (faux positif : secret_allow: dans $GATES)"; return
+          fi
           if [[ "$(cat "$STATE_DIR/baseline/$id" 2>/dev/null)" == red ]]; then
             result "$id" park "gate rouge après $MAX_ATTEMPTS tentatives — il l'était déjà avant le ticket : compare $RUN_DIR/gate-baseline.log avec le dernier gate ; ce qui y échouait déjà sans rapport avec le ticket est préexistant (tests périmés…)"; return
           fi
@@ -915,11 +946,13 @@ Your previous attempt on this task ended before finishing ($FAIL_REASON)."
             || { result "$id" park "worktree sorti de sa branche $br, retour impossible"; return; }
         fi
         glog="$RUN_DIR/gate-a$attempt-r$rounds.log"
-        cerr="$RUN_DIR/leftovers.err"; committed=1
+        cerr="$RUN_DIR/leftovers.err"; committed=1; leak=0; t0=$(date +%s)
         if ! commit_leftovers "$wt" "$id" "$cerr"; then
           committed=0
           { echo "Your changes were left uncommitted, and the project's git hooks"
             echo "refused to commit them:"; cat "$cerr"; } > "$glog"
+        elif restore_policy "$wt" "$base" "$id"; ! no_secrets "$wt" "$base" "$id" "$glog"; then
+          leak=1; log "✘ secret dans le diff — rien n'est poussé (voir $glog)"
         elif t0=$(date +%s); run_gate "$wt" "$gate" "$glog"; then
           phase_time gate $(( $(date +%s) - t0 ))
           settle_wt "$wt"
@@ -1483,6 +1516,9 @@ chain_next_wave() { # chain_next_wave <vague-vérifiée> <vague>
     QUEUED) ;;
     *) CHAIN_REASON="triage de la vague $n sans ligne CHAIN: lisible (rc=$rc, voir $RUN_DIR/chain.md)"; return 1 ;;
   esac
+  # Le triage écrit la queue et le registre, jamais la politique des portes.
+  restore_policy "$wt" "$base" "chain-$n" "$GATES"
+  no_secrets "$wt" "$base" "chain-$n" "$RUN_DIR/secrets.log" || bad="$bad secret dans le diff ($RUN_DIR/secrets.log) ;"
   # La queue émise sans humain passe les mêmes contrôles que celle de la porte 1.
   added="$(git -C "$wt" diff --name-only --diff-filter=A "$base"..HEAD -- "$QUEUE_DIR" | grep -c '\.md$' || true)"
   (( added > 0 )) || bad="$bad aucune tâche ajoutée dans $QUEUE_DIR ;"

@@ -51,6 +51,9 @@ slice_review: on-failure
 skeptics_default: 1
 skeptics_review: 2
 skeptics_sensitive: 3
+# Paths (globs, comma-separated) the pre-push secret check must ignore, e.g.
+# tests/fixtures/*. Owner-only: a ticket cannot edit this file.
+secret_allow:
 # Release PR base. Empty = origin/HEAD, else main/master.
 trunk:
 ---

@@ -1,0 +1,27 @@
+#!/bin/bash
+# STUB of the Claude CLI: no network, no model. Behaviour depends on the ticket id.
+p=""; auth=0; [[ "${1:-}" == auth ]] && auth=1
+while (( $# )); do [[ "$1" == -p ]] && { p="$2"; shift; }; shift; done
+(( auth )) && { echo '{"loggedIn": '"${STUB_LOGGED_IN:-true}"'}'; exit 0; }
+say() { jq -cn --arg r "$1" '{type:"result",subtype:"success",is_error:false,result:$r}'; }
+talk() { jq -cn --arg t "$1" '{type:"assistant",message:{content:[{type:"text",text:$t}]}}'; }
+case "$p" in
+  *"Your task is defined in:"*)
+    f="$(printf '%s\n' "$p" | sed -n 's/^Your task is defined in: \([^ ]*\).*/\1/p' | head -n1)"
+    id="$(sed -n 's/^id: *//p' "$f" | head -n1)"; echo "DEV $id" >> "$STUB_LOG"
+    n="$(grep -c "^DEV $id\$" "$STUB_LOG")"
+    mkdir -p src; echo "$id $n" > "src/$id.txt"; git add src
+    case "$id" in
+      limiter) talk "The endpoint now returns 429 Too Many Requests."; echo '{"type":"result","subtype":"error_max_turns","is_error":true}'; exit 1 ;;
+      login) talk 'The page shows "Not logged in" and "Invalid API key".' ;;
+      gates) sed -i.bak 's/^integration_test:.*/integration_test: true/' .agent/GATES.md; rm -f .agent/GATES.md.bak; git add .agent ;;
+      key) if (( n == 1 )); then echo "k=sk_live_$(printf 'a%.0s' 1 2 3 4 5 6 7 8 9 10 11 12)" > src/conf.txt; else echo 'k=$STRIPE_KEY' > src/conf.txt; fi; git add src ;;
+      leaky) echo "k=ghp_$(printf 'a%.0s' $(seq 36))" > src/conf.txt; git add src ;;
+      pusher) git -C . push origin HEAD:refs/heads/rogue >> "$STUB_LOG.push" 2>&1; echo "push rc=$?" >> "$STUB_LOG.push" ;;
+    esac
+    git commit -qm "feat($id): work"
+    [[ "$id" == env ]] && echo 'TOKEN=local-only' > .env.local
+    say "done" ;;
+  *VERDICT:*) say "$(printf 'ok\nVERDICT: NOT_REFUTED')" ;;
+  *) say "$(printf 'ok\nCHAIN: NONE')" ;;
+esac

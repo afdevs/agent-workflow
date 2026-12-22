@@ -101,7 +101,9 @@ supplies the current answer or the default; the body says where it plugs in.
 The task-specific discipline. E.g. TDD: one failing test → minimal code to
 pass → refactor → repeat; never write tests in bulk against imagined behavior.
 E.g. ratchet: the error count may never rise; never trade it for `as any` /
-`@ts-ignore` / config loosening.
+`@ts-ignore` / config loosening. (The owner records the baseline once with
+`check-ratchet.sh --init` in the main checkout; put `--tighten` in
+`integration_test:`, never in a ticket gate.)
 
 ## Steps
 - [ ] Numbered, checkable, each independently committable if possible.
