@@ -157,8 +157,20 @@ verified_table() {
   local f
   for f in "$STATE_DIR"/waves/*.verified; do [[ -e "$f" ]] && printf 'V\t%s\n' "$(basename "$f" .verified)"; done
 }
-graph() { # graph validate|ready|wave|blocked|waves — voir lib/graph.awk
-  { task_table; state_table; verified_table; } | awk -v mode="$1" -f "$LIB_DIR/graph.awk"
+touches_table() { # C id fichiers — une ligne par tâche qui déclare touches:
+  task_files | tr '\n' '\0' | xargs -0 awk '
+    function out() { if (id != "" && c != "") printf "C\t%s\t%s\n", id, c }
+    function val(s) { sub(/^[a-z]+:[ \t]*/, "", s); sub(/[ \t]+#([ \t].*)?$/, "", s); gsub(/["\047\t]/, " ", s); gsub(/^ +| +$/, "", s); return s }
+    FNR == 1 { out(); id = c = ""; stop = 0; next }
+    { sub(/\r$/, "") }
+    stop { next }
+    /^---$/ { stop = 1; next }
+    /^id:/ && id == "" { id = val($0) }
+    /^touches:/ && c == "" { c = val($0); if (c ~ /^\[.*\]$/) c = substr(c, 2, length(c) - 2); if (c ~ /^(none|null|~)$/) c = "" }
+    END { out() }' 2>/dev/null
+}
+graph() { # graph validate|ready|held|wave|blocked|waves — voir lib/graph.awk
+  { task_table; state_table; verified_table; case "$1" in ready|held) touches_table ;; esac; } | awk -v mode="$1" -f "$LIB_DIR/graph.awk"
 }
 ready_tasks() { # "id<TAB>file", chemin critique d'abord
   graph ready | sort -t "$TAB" -k1,1nr -k2,2n | cut -f3,4

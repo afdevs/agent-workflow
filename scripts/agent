@@ -14,6 +14,7 @@
 #   agent preflight    tout vérifier sans rien lancer
 #   agent decisions [--ask]  le registre des décisions (--ask : y répondre une par une)
 #   agent logs [id]    voir un agent travailler en direct
+#   agent findings [id] [--all]  ce que les relecteurs et la QA ont écrit
 #   agent retry <id>   relancer une tâche parquée (après l'avoir corrigée)
 #   agent review <id>  (secours) faire une tâche soi-même, sous supervision
 #   agent done <id>    (secours) déclarer faite une tâche faite à la main
@@ -211,6 +212,41 @@ cmd_logs() {
   fi
 }
 
+# Les rapports d'un ticket, du plus ancien au plus récent : relecteurs, QA, gate rouge.
+finding_files() { ls -tr "$STATE_DIR/logs/$1"/skeptic*-r*.md "$STATE_DIR/logs/$1"/verify-r*.md "$STATE_DIR/logs/$1"/gate-findings-r*.md 2>/dev/null; }
+finding_line() { # finding_line <fichier> → « relecteur 1, tour 0 : NOT_REFUTED »
+  local b who v; b="$(basename "$1" .md)"
+  case "$b" in skeptic*) who="${b#skeptic}"; who="relecteur ${who%%-*}" ;; verify*) who="QA" ;; *) who="gate" ;; esac
+  v="$(grep -oE '(VERDICT|VERIFY): *[A-Z_]+' "$1" | tail -n 1 | sed 's/^[A-Z]*: *//')"
+  [[ "$who" == gate ]] && v="rouge"
+  echo "$who, tour ${b##*-r} : ${v:-aucun verdict lisible}"
+}
+cmd_findings() { # agent findings [id] [--all]
+  local id="" all=0 a d f files last="" round shown=0
+  for a in "$@"; do case "$a" in --all|-a) all=1 ;; *) id="$a" ;; esac; done
+  if [[ -z "$id" ]]; then
+    for d in "$STATE_DIR"/logs/*/; do
+      id="$(basename "$d")"; last="$(finding_files "$id" | tail -n 1)"
+      [[ -n "$last" ]] || continue
+      (( shown++ == 0 )) && echo "${c_b}RELECTURES${c_0}"
+      printf '  %-14s %-12s %s\n' "$id" "$(status_of "$id")" "$(finding_line "$last")"
+    done
+    if (( shown )); then echo "${c_dim}Détail : agent findings <id>   (--all : tous les tours)${c_0}"
+    else echo "Aucune relecture pour l'instant."; fi
+    return 0
+  fi
+  files="$(finding_files "$id")"
+  [[ -n "$files" ]] || { echo "Aucune relecture pour $id."; return 1; }
+  echo "${c_b}$id${c_0} — $(status_of "$id")"
+  [[ -s "$STATE_DIR/pr/$id" ]] && echo "${c_dim}PR : $(head -n 1 "$STATE_DIR/pr/$id")${c_0}"
+  while IFS= read -r f; do echo "  $(finding_line "$f")"; last="$f"; done <<<"$files"
+  round="${last##*-r}"
+  while IFS= read -r f; do
+    (( all )) || [[ "${f##*-r}" == "$round" ]] || continue
+    echo; echo "${c_b}── $(finding_line "$f")${c_0}  ${c_dim}$f${c_0}"; echo; cat "$f"
+  done <<<"$files"
+}
+
 cmd_retry() {
   local id="${1:-}" f w
   [[ -z "$id" ]] && { echo "usage: agent retry <id>   (ex: agent retry p4-22)"; exit 1; }
@@ -348,6 +384,7 @@ cmd_status() {
     echo "${c_b}EN COURS${c_0}  ${c_ok}●${c_0} ${nrun} agent(s) :${running:- démarrage...}${ready:+ · $ready à intégrer}"
     line="$(tail -n1 "$STATE_DIR/queue.log" 2>/dev/null | sed 's/^\[[^]]*\] //')"
     [[ -n "$line" ]] && echo "          ${c_dim}$line${c_0}"
+    graph held | awk -F'\t' -v d="$c_dim" -v z="$c_0" '{ printf "          %s%s attend %s (même fichier : %s)%s\n", d, $1, $2, $3, z }'
   else
     echo "${c_b}EN COURS${c_0}  ${c_dim}○ arrêté${c_0}"
   fi
@@ -371,6 +408,7 @@ cmd_status() {
       [[ "$(cat "$sf")" == "blocked" ]] || continue
       pid="$(basename "$sf")"
       echo "      ${c_b}$pid${c_0} — $(grep -A1 "^## $pid" "$INBOX" 2>/dev/null | grep -m1 'Reason:' | sed 's/.*Reason:\*\* *//')"
+      [[ -n "$(finding_files "$pid")" ]] && echo "      ${c_dim}les constats :  agent findings $pid${c_0}"
       echo "      ${c_dim}corrige la tâche puis :  agent retry $pid${c_0}"
     done
     acted=1
@@ -467,10 +505,11 @@ case "${1:-status}" in
   decisions) shift; cmd_decisions "$@" ;;
   preflight) cmd_preflight ;;
   logs) shift; cmd_logs "$@" ;;
+  findings) shift; cmd_findings "$@" ;;
   retry) shift; cmd_retry "$@" ;;
   review) shift; cmd_review "$@" ;;
   done) shift; cmd_done "$@" ;;
   finish) cmd_finish ;;
-  -h|--help|help) sed -n '2,20p' "$_self" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) echo "agent plan <doc|idée> | approve | run | status | finish | sync | preflight | decisions | logs [id] | retry <id> | review <id> | done <id>"; exit 1 ;;
+  -h|--help|help) sed -n '2,21p' "$_self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "agent plan <doc|idée> | approve | run | status | finish | sync | preflight | decisions | logs [id] | findings [id] | retry <id> | review <id> | done <id>"; exit 1 ;;
 esac

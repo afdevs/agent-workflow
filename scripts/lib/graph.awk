@@ -5,11 +5,15 @@
 #   T <id> <risk> <wave> <deps> <file>   une ligne par tâche
 #   S <id> <status>                      état courant (absent = pending)
 #   V <wave>                             vague déjà vérifiée (gate d'intégration vert)
+#   C <id> <chemins>                     touches: déclaré (modes ready et held seulement)
 #
 # -v mode=
 #   validate  "ERR\t…" / "WARN\t…" : ids dupliqués, deps inconnues, cycles, owner en amont
 #   ready     "prio\tordre\tid\tfile" des tâches lançables de la vague courante
 #             (trier : sort -k1,1nr -k2,2n — chemin critique d'abord, puis ordre de queue)
+#             Deux tâches dont les touches: se recoupent ne sont jamais lancées ensemble.
+#   held      "id\tautre\tchemin" : prêtes, mais retenues par une tâche en cours
+#             (ou prioritaire) qui touche les mêmes fichiers
 #   wave      "w\ttotal\tdone\tactive\tready\tblocked\tunknown" pour la vague courante,
 #             rien s'il ne reste aucune vague non vérifiée avec du travail exécutable
 #   blocked   "id\tbloqueur" : tâches en attente derrière une tâche parquée (transitivement)
@@ -33,6 +37,7 @@ $1 == "T" {
 }
 $1 == "S" { st[$2] = $3; next }
 $1 == "V" { verified[$2 + 0] = 1; next }
+$1 == "C" { touchstr[$2] = $3; next }
 
 function stat(t) { return (t in st) ? st[t] : "pending" }
 function runnable(t) { return risk[t] == "auto" || risk[t] == "review" }
@@ -71,6 +76,51 @@ function deps_done(t,   i, d) {
     if (stat(d) != "done") return 0
   }
   return 1
+}
+
+# touches: → préfixes de chemin, sans rien après le premier joker (* ? {).
+# Prudent exprès : trop sérialiser coûte du temps, pas assez coûte un conflit.
+# Les [crochets] restent littéraux : app/[id]/page.tsx est un vrai chemin.
+function load_touches(t,   m, a, j, p, cut) {
+  nt[t] = 0
+  if (!(t in touchstr)) return
+  m = split(touchstr[t], a, /[ ,;]+/)
+  for (j = 1; j <= m; j++) {
+    p = a[j]; if (p == "") continue
+    if (match(p, /[*?{]/)) { p = substr(p, 1, RSTART - 1); if (!sub(/\/[^\/]*$/, "", p)) p = "" }
+    while (sub(/^\.\//, "", p) || sub(/^\/+/, "", p)) ;
+    sub(/\/+$/, "", p); if (p == ".") p = ""
+    P[t, ++nt[t]] = p
+  }
+}
+# Le chemin commun à deux tâches ("." = tout le dépôt), "" si elles sont disjointes.
+function overlap(t, u,   i, j, a, b) {
+  for (i = 1; i <= nt[t]; i++) for (j = 1; j <= nt[u]; j++) {
+    a = P[t, i]; b = P[u, j]
+    if (a == "" || b == "") return (a b == "" ? "." : a b)
+    if (a == b || index(a, b "/") == 1) return a
+    if (index(b, a "/") == 1) return b
+  }
+  return ""
+}
+# Choisit, par priorité, les tâches prêtes sans fichier commun avec une tâche en
+# cours (ou à intégrer) ni avec une prête mieux placée. Sans touches: rien ne retient.
+function select_ready(cw,   i, j, k, t, c, x, nb) {
+  for (i = 1; i <= n; i++) {
+    t = ids[i]; load_touches(t)
+    if (active(stat(t))) busy[++nb] = t
+    else if (runnable(t) && wave[t] == cw && stat(t) == "pending" && deps_done(t)) {
+      for (k = ++c; k > 1 && cp(cand[k - 1]) < cp(t); k--) cand[k] = cand[k - 1]
+      cand[k] = t
+    }
+  }
+  for (i = 1; i <= c; i++) {
+    t = cand[i]
+    for (j = 1; j <= nb; j++) if ((x = overlap(t, busy[j])) != "") break
+    if (j <= nb) { if (mode == "held") print t "\t" busy[j] "\t" x; continue }
+    busy[++nb] = t
+    if (mode == "ready") print cp(t) "\t" order[t] "\t" t "\t" file[t]
+  }
 }
 
 # Plus basse vague portant du travail exécutable et pas encore vérifiée.
@@ -176,14 +226,7 @@ END {
   cw = current_wave()
   if (cw < 0) exit
 
-  if (mode == "ready") {
-    for (i = 1; i <= n; i++) {
-      t = ids[i]
-      if (!runnable(t) || wave[t] != cw || stat(t) != "pending") continue
-      if (deps_done(t)) print cp(t) "\t" order[t] "\t" t "\t" file[t]
-    }
-    exit
-  }
+  if (mode == "ready" || mode == "held") { select_ready(cw); exit }
 
   if (mode == "wave") {
     ctot = cdn = cac = crd = cbk = cun = 0
