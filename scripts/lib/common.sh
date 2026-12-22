@@ -451,7 +451,14 @@ claude_account() { # -> "email (org)" | "unknown"
   local j mail org
   j="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/}"; j="${j:-$HOME/}.claude.json"
   [[ -r "$j" ]] || { echo unknown; return; }
-  # .claude.json est pretty-printed : tolérer les espaces autour du ':'
+  # Le compte connecté est oauthAccount ; d'autres « emailAddress » peuvent
+  # précéder dans le fichier (le premier trouvé n'est pas forcément le bon).
+  if command -v jq >/dev/null 2>&1; then
+    mail="$(jq -r '.oauthAccount.emailAddress // empty' "$j" 2>/dev/null)"
+    org="$(jq -r '.oauthAccount.organizationName // empty' "$j" 2>/dev/null)"
+    [[ -n "$mail" ]] && { echo "$mail${org:+ ($org)}"; return; }
+  fi
+  # sans jq : .claude.json est pretty-printed, tolérer les espaces autour du ':'
   mail=$(grep -oE '"emailAddress"[[:space:]]*:[[:space:]]*"[^"]*"'     "$j" | head -n1 | cut -d'"' -f4)
   org=$( grep -oE '"organizationName"[[:space:]]*:[[:space:]]*"[^"]*"' "$j" | head -n1 | cut -d'"' -f4)
   echo "${mail:-unknown}${org:+ ($org)}"
@@ -542,6 +549,15 @@ pr_platform_init() {
   return 0
 }
 pr_platform() { pr_platform_init; echo "$_PR_PLATFORM"; }
+# Le compte qui ouvre les PR et les issues : le compte gh/glab ACTIF, distinct
+# du compte Claude des agents.
+forge_login() {
+  pr_platform_init
+  case "$_PR_PLATFORM" in
+    github) gh api user --jq .login 2>/dev/null ;;
+    gitlab) glab api user 2>/dev/null | jq -r '.username // empty' 2>/dev/null ;;
+  esac
+}
 pr_open() { # pr_open <base> <head> <titre> <fichier-corps> [draft] → URL ; idempotent
   local base="$1" head="$2" title="$3" body="$4" draft="${5:-}" url
   case "$(pr_platform)" in
@@ -884,7 +900,7 @@ preflight() {
   if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then pf ok "timeout"
   else pf warn "pas de timeout (macOS : brew install coreutils) — un agent bloqué ne sera pas tué"; fi
 
-  echo "${c_b}Compte & auth${c_0}"
+  echo "${c_b}Comptes${c_0}"
   if ! resolve_claude_profile; then pf fail "AGENT_CLAUDE_CONFIG_DIR introuvable : $AGENT_CLAUDE_CONFIG_DIR"
   else
     [[ -n "$PROFILE_NOTE" ]] && pf warn "${PROFILE_NOTE#⚠ }"
@@ -893,7 +909,7 @@ preflight() {
     if (( n == 1 )); then
       pf fail "profil Claude ${CLAUDE_CONFIG_DIR:-par défaut (~/.claude)} NON CONNECTÉ — chaque agent échouerait. $(claude_profiles_hint)"
     elif [[ "$b" == unknown ]]; then pf warn "profil Claude sans compte lisible (${CLAUDE_CONFIG_DIR:-défaut}) — claude puis /login ?"
-    else pf ok "compte : $b$( (( n == 0 )) && echo ' — connecté')"; fi
+    else pf ok "compte Claude des agents (leur usage est décompté ici) : $b$( (( n == 0 )) && echo ' — connecté') ${c_dim}— profil ${CLAUDE_CONFIG_DIR:-~/.claude} (AGENT_CLAUDE_CONFIG_DIR pour en changer)${c_0}"; fi
   fi
   case "$QUEUE_MODE" in
     github) if command -v gh >/dev/null && gh auth status --hostname github.com --active >/dev/null 2>&1; then pf ok "gh authentifié"; else pf fail "QUEUE_MODE=github : gh absent ou non authentifié"; fi ;;
@@ -903,7 +919,7 @@ preflight() {
   pr_platform_init; plat="$_PR_PLATFORM"
   if [[ "$b" != off ]]; then
     if [[ "$plat" == none ]]; then pf warn "pr_mode=$b mais remote '$PUSH_REMOTE' sans gh/glab authentifié — aucun PR ne sera ouvert"
-    else pf ok "PR via $plat (pr_mode=$b : $( [[ "$b" == ticket ]] && echo 'un PR par ticket + une release par jalon' || echo 'une release par jalon' ))"; fi
+    else pf ok "PR via $plat, compte ${c_b}$(forge_login || true)${c_0} (pr_mode=$b : $( [[ "$b" == ticket ]] && echo 'un PR par ticket + une release par jalon' || echo 'une release par jalon' )) ${c_dim}— compte $( [[ "$plat" == github ]] && echo 'actif de gh (gh auth switch pour en changer)' || echo 'de glab' )${c_0}"; fi
     if [[ "$plat" == github && "$(gh api 'repos/{owner}/{repo}' --jq .allow_merge_commit 2>/dev/null)" == false ]]; then
       pf warn "le dépôt GitHub interdit les merge commits — une release fusionnée en squash met la suivante en conflit (Settings → Pull Requests → Allow merge commits)"
     fi
