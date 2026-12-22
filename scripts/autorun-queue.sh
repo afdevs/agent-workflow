@@ -1624,7 +1624,7 @@ SKEPTICS_DEFAULT="$(setting SKEPTICS_DEFAULT skeptics_default 1)"
 SKEPTICS_REVIEW="$(setting SKEPTICS_REVIEW skeptics_review 2)"
 SKEPTICS_SENSITIVE="$(setting SKEPTICS_SENSITIVE skeptics_sensitive 3)"
 
-log "=== queue start | mode=$QUEUE_MODE | model=$MODEL | parallel=$PARALLEL | profile=${CLAUDE_CONFIG_DIR:-default} | account=$(claude_account) ==="
+log "=== queue start | mode=$QUEUE_MODE | model=$MODEL | parallel=$PARALLEL | profile=${CLAUDE_CONFIG_DIR:-default} | claude=$(claude_account) | forge=$(f="$(forge_login 2>/dev/null)"; echo "${f:--}") ==="
 [[ -n "$PROFILE_NOTE" ]] && log "$PROFILE_NOTE"
 log "intégration : $INTEGRATION_BRANCH → tronc $(trunk_branch) | worktrees : $WT_ROOT | pr=$PR_MODE_EFF auto-merge=$AUTO_MERGE_EFF auto-chain=$AUTO_CHAIN_EFF"
 
