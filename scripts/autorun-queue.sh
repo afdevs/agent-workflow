@@ -47,6 +47,7 @@ _self="${BASH_SOURCE[0]}"
 while [[ -L "$_self" ]]; do _l="$(readlink "$_self")"; [[ "$_l" == /* ]] && _self="$_l" || _self="$(dirname "$_self")/$_l"; done
 HERE="$(cd "$(dirname "$_self")" && pwd)"
 
+AGENT_ORIG_PWD="${AGENT_ORIG_PWD:-$PWD}"; export AGENT_ORIG_PWD   # pour les chemins relatifs d'agent plan
 # Tout est relatif à la racine du worktree d'intégration, d'où que l'on lance.
 _root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "pas dans un dépôt git" >&2; exit 1; }
 cd "$_root" || exit 1
@@ -54,6 +55,7 @@ MODE=run
 [[ "${1:-}" == plan ]] && { MODE=plan; shift; }
 
 QUEUE_MODE="${QUEUE_MODE:-local}"   # local | github | gitlab
+export PYTHONDONTWRITEBYTECODE=1    # pas de __pycache__ semé par les agents et les gates
 QUEUE_DIR="${QUEUE_DIR:-.agent/queue}"
 STATE_DIR="${STATE_DIR:-.agent/run}"
 INBOX="${INBOX:-.agent/HUMAN-INBOX.md}"
@@ -71,7 +73,7 @@ DEFAULT_BACKOFF="${DEFAULT_BACKOFF:-300}"
 MAX_BACKOFF="${MAX_BACKOFF:-21600}"
 RESET_BUFFER="${RESET_BUFFER:-90}"
 ALLOWED_TOOLS="${ALLOWED_TOOLS:-Read,Write,Edit,Glob,Grep,Bash}"
-DISALLOWED_TOOLS="${DISALLOWED_TOOLS:-Bash(git push:*),Bash(git filter-repo:*),Bash(git reset:*),Bash(git rebase:*),Bash(rm:*),Bash(git rm:*),Bash(supabase:*),WebFetch}"
+DISALLOWED_TOOLS="${DISALLOWED_TOOLS:-Bash(git push:*),Bash(git filter-repo:*),Bash(git reset:*),Bash(git rebase:*),Bash(rm:*),Bash(supabase:*),WebFetch}"
 
 # ─── parallélisme & intégration ──────────────────────────────────────────────
 PARALLEL="${PARALLEL:-4}"                  # tâches simultanées, chacune dans son worktree
@@ -372,16 +374,24 @@ run_agent() {
   (( PLAN_PHASE )) && dis="$PLAN_DISALLOWED_TOOLS"
   mkdir -p "$RUN_DIR"
   while :; do
+    [[ -f "$STATE_DIR/auth_failed" ]] && return 77
     left="$(rl_left)"; (( left > 0 )) && sleep_until "$left"
     ln -sfn "$PWD/$json" "$STATE_DIR/last.json" 2>/dev/null
     ( cd "$cwd" && run_to "$tmo" claude -p "$prompt" \
         --model "$model" --output-format stream-json --verbose \
         ${sys:+--append-system-prompt} ${sys:+"$sys"} \
         --allowedTools "$tools" --disallowedTools "$dis" \
-        --max-turns "$turns" ) >"$json" 2>"$err"
+        --max-turns "$turns" ) </dev/null >"$json" 2>"$err"
     rc=$?
-    LAST_JSON="$json"; LAST_ERR="$err"; OUT_JSON="$json"; OUT_ERR="$err"
+    LAST_JSON="$json"; LAST_ERR="$err"; OUT_JSON="$json"; OUT_ERR="$err"; LAST_TURNS="$turns"
     combined="$(cat "$json" "$err" 2>/dev/null)"
+    # Connexion perdue (session expirée la nuit…) : rien à corriger dans le
+    # ticket — on arrête tout proprement, sans consommer de tentative.
+    if grep -qiE 'Not logged in|Please run /login|OAuth token (has )?expired|authentication_error|Invalid API key' <<<"$combined"; then
+      touch "$STATE_DIR/auth_failed"
+      log "✘ connexion Claude perdue ($name) — reconnecte le profil ${CLAUDE_CONFIG_DIR:-par défaut} (claude puis /login), puis agent run"
+      return 77
+    fi
     if (( rc != 0 )) && is_rate_limited "$combined"; then
       log "usage limit hit ($name)"
       if w=$(seconds_until_reset "$combined"); then
@@ -406,7 +416,7 @@ explain_failure() { # explain_failure <rc> <timeout> — pose FAIL_REASON
   log "agent exited $1 — $FAIL_REASON"
   case "$FAIL_REASON" in
     max_turns|error_max_turns)
-      log "  ↳ MAX_TURNS=$MAX_TURNS épuisé — ce n'est PAS une limite d'usage ; relever MAX_TURNS" ;;
+      log "  ↳ limite de ${LAST_TURNS:-?} tours épuisée — ce n'est PAS une limite d'usage ; relever MAX_TURNS / SKEPTIC_TURNS / VERIFY_TURNS / CHAIN_TURNS / PLAN_TURNS selon le rôle" ;;
   esac
 }
 
@@ -443,9 +453,19 @@ restore_wt() { # restore_wt <wt> <sha-avant> <qui>
   git -C "$wt" reset -q --hard "$pre" && git -C "$wt" clean -qfd -e "$STATE_DIR"
 }
 # L'agent a oublié de commiter : ne rien perdre, et que le sceptique le voie.
+# Ce qu'un agent laisse en vrac est commité — sauf les caches et produits de
+# build qu'un test ou une commande ont créés (le dépôt n'a pas toujours le
+# .gitignore qui les écarterait) : ils n'ont rien à faire sur la branche.
+LEFTOVER_EXCLUDES=(
+  ':(exclude,glob)**/__pycache__/**' ':(exclude,glob)**/*.pyc' ':(exclude,glob)**/.pytest_cache/**'
+  ':(exclude,glob)**/.mypy_cache/**' ':(exclude,glob)**/.ruff_cache/**' ':(exclude,glob)**/node_modules/**'
+  ':(exclude,glob)**/.nyc_output/**' ':(exclude,glob)**/coverage/**' ':(exclude,glob)**/.next/**'
+  ':(exclude,glob)**/.turbo/**' ':(exclude,glob)**/.DS_Store' ':(exclude,glob).agent/run/**'
+)
 commit_leftovers() { # commit_leftovers <wt> <id> <log-erreur>
   [[ -n "$(git -C "$1" status --porcelain --untracked-files=normal)" ]] || return 0
-  git -C "$1" add -A >/dev/null 2>&1
+  git -C "$1" add -A -- . "${LEFTOVER_EXCLUDES[@]}" >/dev/null 2>&1
+  git -C "$1" diff --cached --quiet && return 0      # rien que des caches : rien à commiter
   if git -C "$1" commit -q -m "wip($2): changements laissés non commités par l'agent" >"$3" 2>&1; then
     log "changements non commités par l'agent → commit wip"; return 0
   fi
@@ -628,6 +648,11 @@ skeptic_prompt() { # skeptic_prompt <lens> <k> <n> <task-rel> <gate> <décisions
 ${6:-  (none)}
 $(ref_note "$TASK_FILE" review)
 
+Other reviewers examine this same worktree AT THE SAME TIME. Do not start
+servers on fixed ports; if you run tests and a failure looks environmental
+(port in use, lock file, cache clash), rerun that test once before counting it
+— an environmental failure is not a finding.
+
 You did not write this code and you owe it nothing. Your entire final response
 is saved verbatim as the findings document: write the findings markdown, then
 the VERDICT line last, with nothing after it.
@@ -690,7 +715,7 @@ result() { # result <id> ready|park|requeue <raison> [constats]
   mv -f "$STATE_DIR/result/$1.tmp.$$" "$STATE_DIR/result/$1"
 }
 
-# Les sceptiques, un par un, arrêt au premier qui réfute. → 0 | 1 (CHALLENGE_FINDINGS) | 75
+# Les relecteurs en parallèle (voir challenge). → 0 | 1 (CHALLENGE_FINDINGS)
 # Un relecteur, en sous-shell : son rapport dans skeptic<k>-r<tour>.md.
 skeptic_run() { # skeptic_run <k> <n> <lentille> <tour> <wt> <task-rel> <gate> <décisions>
   local k="$1" n="$2" lens="$3" round="$4" wt="$5" trel="$6" gate="$7" dec="$8" tries=0 rc text
@@ -748,7 +773,7 @@ challenge() { # challenge <id> <task> <task-rel> <wt> <base> <gate> <décisions>
   return 0
 }
 
-# La vérification de bout en bout du champ verify:. → 0 | 1 (VERIFY_FINDINGS) | 75
+# La vérification de bout en bout du champ verify:. → 0 | 1 (VERIFY_FINDINGS)
 verify_e2e() { # verify_e2e <id> <task-rel> <wt> <scénario> <tour>
   local id="$1" trel="$2" wt="$3" scen="$4" round="$5" pre rc text v why out="$RUN_DIR/verify-r$5.md"
   pre="$(git -C "$wt" rev-parse HEAD)"
@@ -808,12 +833,45 @@ for why). Inspect it (git log/diff parked/$id) and reuse what is good."
 A previous attempt conflicted with work integrated meanwhile and was set aside
 as prior/$id. Redo it on top of the current code, reusing what still applies."
 
+  # Gate « témoin » sur le code intact, une fois par ticket : rouge AVANT tout
+  # travail = des échecs préexistants (tests périmés…) que le ticket n'a pas
+  # causés. Le développeur le sait d'emblée, et un parking le dit en clair.
+  mkdir -p "$STATE_DIR/baseline"
+  if (( attempt == 0 )) && [[ ! -f "$STATE_DIR/baseline/$id" ]] \
+     && [[ "$(git -C "$wt" rev-parse HEAD)" == "$base" ]] && [[ -z "$(git -C "$wt" status --porcelain --untracked-files=no)" ]]; then
+    t0=$(date +%s)
+    if run_gate "$wt" "$gate" "$RUN_DIR/gate-baseline.log"; then
+      echo green > "$STATE_DIR/baseline/$id"
+      log "gate témoin : déjà vert avant tout travail (il devra le rester)"
+    else
+      echo red > "$STATE_DIR/baseline/$id"
+      log "gate témoin : rouge avant le travail (attendu si le ticket crée ce que le gate vérifie ; sinon, échecs préexistants) — signalé au développeur"
+    fi
+    settle_wt "$wt"
+    phase_time témoin $(( $(date +%s) - t0 ))
+  fi
+  if [[ "$(cat "$STATE_DIR/baseline/$id" 2>/dev/null)" == red ]]; then
+    cp "$RUN_DIR/gate-baseline.log" "$wt/$STATE_DIR/gate-baseline.log" 2>/dev/null
+    notes="$notes
+Before you changed anything, the gate already FAILED (output:
+$STATE_DIR/gate-baseline.log). Part of that may be expected — what this task
+creates does not exist yet. Failures unrelated to this task are pre-existing.
+Fix them only when they are clearly stale or trivially wrong (say why in the
+commit message, never by weakening a test); if fixing one needs a business
+decision, write a DECISION-NEEDED line in $PROGRESS and finish your own task."
+  fi
+
   phase=impl
   while :; do
     case "$phase" in
       impl)
-        attempt=$(( attempt + 1 )); echo "$attempt" > "$STATE_DIR/attempts/$id"
+        # attempts/<id> compte les tentatives RATÉES : une interruption ou un
+        # crash ne consomme rien.
+        attempt=$(( attempt + 1 ))
         if (( attempt > MAX_ATTEMPTS )); then
+          if [[ "$(cat "$STATE_DIR/baseline/$id" 2>/dev/null)" == red ]]; then
+            result "$id" park "gate rouge après $MAX_ATTEMPTS tentatives — il l'était déjà avant le ticket : compare $RUN_DIR/gate-baseline.log avec le dernier gate ; ce qui y échouait déjà sans rapport avec le ticket est préexistant (tests périmés…)"; return
+          fi
           result "$id" park "failed gate or agent after $MAX_ATTEMPTS attempts"; return
         fi
         m="$(task_model "$task" "$MODEL" "$attempt")"
@@ -822,7 +880,9 @@ as prior/$id. Redo it on top of the current code, reusing what still applies."
         run_agent "impl-a$attempt" "$wt" "$m" "$MAX_TURNS" "$RUN_TIMEOUT" "$ALLOWED_TOOLS" \
           "$(impl_prompt "$br" "$trel" "$gate" "$dec" "$notes")" developer
         rc=$?; phase_time dev $(( $(date +%s) - t0 ))
+        (( rc == 77 )) && { result "$id" requeue "connexion Claude perdue"; return; }
         if (( rc != 0 )); then
+          echo "$attempt" > "$STATE_DIR/attempts/$id"
           explain_failure "$rc" "$RUN_TIMEOUT"
           notes="$notes
 Your previous attempt on this task ended before finishing ($FAIL_REASON)."
@@ -841,6 +901,7 @@ Your previous attempt on this task ended before finishing ($FAIL_REASON)."
         run_agent "fix-r$rounds" "$wt" "$m" "$MAX_TURNS" "$RUN_TIMEOUT" "$ALLOWED_TOOLS" \
           "$(fix_prompt "$br" "$trel" "$gate" "$dec" "$STATE_DIR/findings.md")" developer
         rc=$?; phase_time correction $(( $(date +%s) - t0 ))
+        (( rc == 77 )) && { rounds=$(( rounds - 1 )); result "$id" requeue "connexion Claude perdue"; return; }
         if (( rc != 0 )); then
           explain_failure "$rc" "$RUN_TIMEOUT"
           result "$id" park "le correcteur n'a pas abouti au tour $rounds ($FAIL_REASON)" "$findings"; return
@@ -867,11 +928,13 @@ Your previous attempt on this task ended before finishing ($FAIL_REASON)."
           t0=$(date +%s)
           challenge "$id" "$task" "$trel" "$wt" "$base" "$gate" "$dec" "$rounds"; rc=$?
           phase_time relecture $(( $(date +%s) - t0 ))
+          [[ -f "$STATE_DIR/auth_failed" ]] && { result "$id" requeue "connexion Claude perdue"; return; }
           if (( rc == 1 )); then findings="$CHALLENGE_FINDINGS"; kind="sceptique"; phase=fix; continue; fi
           if [[ -n "$scen" ]]; then
             t0=$(date +%s)
             verify_e2e "$id" "$trel" "$wt" "$scen" "$rounds"; rc=$?
             phase_time QA $(( $(date +%s) - t0 ))
+            [[ -f "$STATE_DIR/auth_failed" ]] && { result "$id" requeue "connexion Claude perdue"; return; }
             if (( rc == 1 )); then findings="$VERIFY_FINDINGS"; kind="vérification e2e"; phase=fix; continue; fi
           else
             echo "—" > "$STATE_DIR/verify/$id"
@@ -888,6 +951,7 @@ Your previous attempt on this task ended before finishing ($FAIL_REASON)."
         (( committed )) && settle_wt "$wt"
         mkdir -p "$wt/$STATE_DIR"; cp "$glog" "$wt/$STATE_DIR/gate.log"
         if (( rounds == 0 )); then
+          echo "$attempt" > "$STATE_DIR/attempts/$id"
           log "✘ gate failed (attempt $attempt/$MAX_ATTEMPTS)"
           notes="$notes
 Your previous attempt failed its gate. Its output is in $STATE_DIR/gate.log."
@@ -1145,13 +1209,35 @@ harvest_decisions() { # harvest_decisions <id> <base> <sha>
   done < <(git diff "$2" "$3" -- "$PROGRESS" 2>/dev/null | grep '^+' | grep 'DECISION-NEEDED:')
 }
 dec_append() { # dec_append <id> <question> <options> <défaut> <impact> <statut> — insère après la dernière ligne du registre
-  local row
-  row="| $1 | $(echo "$2" | tr '|' '/') | $(echo "$3" | tr '|' '/') | $(echo "$4" | tr '|' '/') | $5 | $6 | |"
-  awk -v row="$row" '
-    { lines[NR] = $0 }
-    /^[ \t]*\|/ { if (!intable) { intable = 1; isid = tolower($0) ~ /\|[ \t]*id[ \t]*\|/ } if (isid) last = NR; next }
+  # Les cellules suivent l'ordre des colonnes de l'EN-TÊTE (le planificateur a
+  # pu les réordonner) ; ordre du modèle si le registre n'a pas encore de table.
+  awk -v id="$1" -v q="$2" -v o="$3" -v d="$4" -v im="$5" -v st="$6" '
+    function clean(x) { gsub(/\|/, "/", x); return x }
+    function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
+    { sub(/\r$/, ""); lines[NR] = $0 }
+    /^[ \t]*\|/ {
+      if (!intable) {
+        intable = 1; isid = 0; nc = split($0, h, "|")
+        for (k = 2; k <= nc; k++) { t = tolower(trim(h[k])); if (t == "id") isid = 1 }
+        if (isid) { delete hc; hn = 0
+          for (k = 2; k <= nc; k++) { t = tolower(trim(h[k])); if (t == "" && k == nc) break; hc[++hn] = t } }
+      }
+      if (isid) last = NR; next }
     { intable = 0 }
-    END { for (i = 1; i <= NR; i++) { print lines[i]; if (i == last) print row } if (!last) print row }
+    function cell(t) {
+      if (t == "id") return id
+      if (t ~ /question/) return clean(q)
+      if (t ~ /option/) return clean(o)
+      if (t ~ /default|défaut|defaut/) return clean(d)
+      if (t ~ /impact/) return clean(im)
+      if (t ~ /status|statut/) return st
+      return ""
+    }
+    END {
+      if (hn) { row = "|"; for (k = 1; k <= hn; k++) row = row " " cell(hc[k]) " |" }
+      else row = "| " id " | " clean(q) " | " clean(o) " | " clean(d) " | " clean(im) " | " st " | |"
+      for (i = 1; i <= NR; i++) { print lines[i]; if (i == last) print row }
+      if (!last) print row }
   ' "$DECISIONS" > "$DECISIONS.tmp" && mv -f "$DECISIONS.tmp" "$DECISIONS"
 }
 
@@ -1194,7 +1280,7 @@ park_task() { # park_task <id> <raison> [constats]
   consec_fails=$(( consec_fails + 1 ))
 }
 
-running_workers() { local f n=0; for f in "$STATE_DIR"/workers/*; do [[ -e "$f" ]] && kill -0 "$(cat "$f")" 2>/dev/null && n=$(( n + 1 )); done; echo "$n"; }
+running_workers() { local f n=0; for f in "$STATE_DIR"/workers/*; do [[ -e "$f" ]] && runner_alive "$(cat "$f")" && n=$(( n + 1 )); done; echo "$n"; }
 
 launch() { # launch <id> <task>
   local id="$1" task="$2" wt br
@@ -1218,7 +1304,9 @@ launch() { # launch <id> <task>
   set_status "$id" running
   tk_event "$id" start
   rm -f "$STATE_DIR/result/$id"
-  ( trap - INT TERM EXIT; worker "$id" "$task" "$wt" ) &
+  # </dev/null : sinon le worker hérite du flux ready_tasks de la boucle, et
+  # le premier `claude -p` lirait les tickets suivants comme suite du prompt.
+  ( trap - INT TERM EXIT; worker "$id" "$task" "$wt" ) </dev/null &
   echo $! > "$STATE_DIR/workers/$id"
 }
 
@@ -1247,7 +1335,7 @@ reap() {
   for f in "$STATE_DIR"/workers/*; do
     [[ -e "$f" ]] || continue
     id="${f##*/}"; pid="$(cat "$f")"
-    kill -0 "$pid" 2>/dev/null && continue
+    runner_alive "$pid" && continue
     wait "$pid" 2>/dev/null
     rm -f "$f"
     handle_result "$id"
@@ -1260,7 +1348,7 @@ recover() {
   for sf in "$STATE_DIR"/state/*; do
     [[ -f "$sf" && "$(cat "$sf")" == running ]] || continue
     id="${sf##*/}"; pid="$(cat "$STATE_DIR/workers/$id" 2>/dev/null)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then log "↺ $id — worker toujours vivant (pid $pid), adopté"; continue; fi
+    if [[ -n "$pid" ]] && runner_alive "$pid"; then log "↺ $id — worker toujours vivant (pid $pid), adopté"; continue; fi
     rm -f "$STATE_DIR/workers/$id"
     handle_result "$id" startup
   done
@@ -1281,7 +1369,7 @@ integrate() { # integrate <id> → 0 | 1 (parquée/relancée) | 4 panne systémi
       harvest_decisions "$id" "$base" "$br"   # le diff de LA tâche, pas de tout ce qui a atterri
       git worktree remove --force "$WT_ROOT/$id" >/dev/null 2>&1
       git branch -q -d "$br" >/dev/null 2>&1
-      rm -f "$STATE_DIR/base/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/resume/$id" "$STATE_DIR/crashes/$id" "$STATE_DIR/conflicts/$id"
+      rm -f "$STATE_DIR/base/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/baseline/$id" "$STATE_DIR/resume/$id" "$STATE_DIR/crashes/$id" "$STATE_DIR/conflicts/$id"
       sync_runner_files "décisions soulevées par $id"
       ticket_landed "$id" "$CUR_SUMMARY"
       log "✔ $id intégrée → $INTEGRATION_BRANCH @ $(git rev-parse --short HEAD)"
@@ -1295,7 +1383,7 @@ integrate() { # integrate <id> → 0 | 1 (parquée/relancée) | 4 panne systémi
         # l'ancienne tentative gardée en prior/<id>, sans entamer ses tentatives.
         git worktree remove --force "$WT_ROOT/$id" >/dev/null 2>&1
         git branch -M "$br" "prior/$id" >/dev/null 2>&1
-        rm -f "$STATE_DIR/base/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/resume/$id"
+        rm -f "$STATE_DIR/base/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/baseline/$id" "$STATE_DIR/resume/$id"
         set_status "$id" pending
         log "↺ conflit de fusion — relancée sur la base à jour (travail précédent : prior/$id)"
       fi
@@ -1358,8 +1446,8 @@ set_wave_status() { # set_wave_status <vague> <statut> — colonne status de WAV
   [[ -f "$WAVES" ]] || return 0
   awk -F'|' -v w="$1" -v st="$2" 'BEGIN { OFS = "|" }
     /^[ \t]*\|/ {
-      if (!hdr) { for (i = 2; i < NF; i++) { h = tolower($i); gsub(/[ \t]/, "", h); if (h == "wave" || h == "vague") wc = i; if (h == "status" || h == "statut") sc = i } if (wc && sc) hdr = 1; print; next }
-      c = $wc; gsub(/[ \t]/, "", c); if (c == w) $sc = " " st " "
+      if (!hdr) { for (i = 2; i <= NF; i++) { h = tolower($i); gsub(/[ \t]/, "", h); if (h == "wave" || h == "vague" || h == "jalon" || h == "milestone") wc = i; if (h == "status" || h == "statut") sc = i } if (wc && sc) hdr = 1; print; next }
+      c = $wc; gsub(/[ \t]/, "", c); sub(/^[Mm]/, "", c); if (c == w) $sc = " " st " "
     }
     { print }' "$WAVES" > "$WAVES.tmp" && mv -f "$WAVES.tmp" "$WAVES"
 }
@@ -1451,24 +1539,31 @@ wave_end() { # wave_end <vague>
   log "✔ vague $w vérifiée"
   release_open "$w"
   tk_wave_done "$w"
+  slice_pause "$w" || return 1               # même si la vague suivante est déjà en file
   [[ -n "$(graph wave)" ]] && return 0      # une vague suivante est déjà en file
   wave_next "$w"
 }
 # Après une vague vérifiée (à l'instant, ou lors d'un run précédent) : la pause
 # unique de slice-review si demandée, sinon l'enchaînement. Mêmes codes que wave_end.
-wave_next() { # wave_next <vague-vérifiée>
-  local w="$1" rc
+# La seule pause de milieu de run, une fois, après la tranche verticale vérifiée.
+slice_pause() { # slice_pause <vague> → 1 = pause posée
   case "$SLICE_REVIEW_EFF" in after-slice|always)
     if ! ls "$STATE_DIR"/waves/*.slice-reviewed >/dev/null 2>&1; then
-      touch "$STATE_DIR/waves/$w.slice-reviewed"   # relancer le run vaut accord
-      escalate "vague $w" "slice_review=$SLICE_REVIEW_EFF : relis la tranche verticale (agent status, git log), puis agent run pour enchaîner"; return 1
+      touch "$STATE_DIR/waves/$1.slice-reviewed"   # relancer le run vaut accord
+      escalate "vague $1" "slice_review=$SLICE_REVIEW_EFF : relis la tranche verticale (agent status, git log), puis agent run pour enchaîner"; return 1
     fi ;;
   esac
+  return 0
+}
+wave_next() { # wave_next <vague-vérifiée>
+  local w="$1" rc
+  slice_pause "$w" || return 1
   if ! is_on "$AUTO_CHAIN_EFF" || (( $(planned_waves) == 0 )); then return 2; fi
   if ! integration_declared; then
     log "⚠ enchaînement suspendu : sans gate d'intégration, la vague $w n'est pas vérifiée de bout en bout"; return 2
   fi
   chain_next_wave "$w" $(( w + 1 )); rc=$?
+  [[ -f "$STATE_DIR/auth_failed" ]] && return 3   # pas une escalade : l'arrêt « connexion » suit
   case "$rc" in
     0) return 0 ;;
     2) return 2 ;;
@@ -1500,12 +1595,16 @@ on_interrupt() {
   for f in "$STATE_DIR"/workers/*; do
     [[ -e "$f" ]] || continue
     pid="$(cat "$f")"; kill_tree "$pid"
-    result "${f##*/}" requeue "run interrompu"
+    # un worker qui avait déjà rendu son résultat (prête, parquée) le garde
+    [[ -f "$STATE_DIR/result/${f##*/}" ]] || result "${f##*/}" requeue "run interrompu"
   done
   rm -f "$STATE_DIR/runner.pid"
   exit 130
 }
-kill_tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done; kill -TERM "$1" 2>/dev/null; }
+# Tout l'arbre d'un coup, figé d'abord : un worker tué en dernier aurait le
+# temps de relancer un agent orphelin.
+tree_pids() { local c; echo "$1"; for c in $(pgrep -P "$1" 2>/dev/null); do tree_pids "$c"; done; }
+kill_tree() { local all; all="$(tree_pids "$1")"; kill -STOP $all 2>/dev/null; kill -TERM $all 2>/dev/null; kill -CONT $all 2>/dev/null; }
 trap on_interrupt INT TERM
 trap 'rm -f "$STATE_DIR/runner.pid"' EXIT
 
@@ -1535,6 +1634,7 @@ if ! preflight >"$RUN_DIR/preflight.txt" 2>&1; then
 fi
 grep -E '⚠' "$RUN_DIR/preflight.txt" | sed 's/^ *//' | while IFS= read -r l; do log "preflight $l"; done
 prepare_repo
+rm -f "$STATE_DIR/auth_failed"
 # Relancer le run vaut réponse à l'escalade : elle se réécrira si la cause demeure.
 rm -f "$STATE_DIR/escalation"
 inbox_drop slice-review && log "escalade slice-review précédente levée par la relance"
@@ -1581,6 +1681,7 @@ while :; do
   fi
   if [[ -z "$STOP_REASON" ]]; then
     (( consec_fails >= CONSEC_FAIL_LIMIT )) && STOP_REASON="STOP: $consec_fails consecutive failures — likely systemic; fix and rerun"
+    [[ -f "$STATE_DIR/auth_failed" ]] && STOP_REASON="STOP: connexion Claude perdue — reconnecte le profil (claude puis /login), puis agent run"
     fw="$(foreign_writes)"
     if [[ -n "$fw" ]]; then
       NO_INTEGRATE=1
@@ -1603,7 +1704,7 @@ while :; do
     if [[ -n "$lw" ]]; then
       LOG_TAG=""; wave_next "$lw"; rc=$?
       case "$rc" in
-        0) continue ;;
+        0|3) continue ;;
         1) STOP_REASON="escalade slice-review — voir $INBOX"; continue ;;
       esac
     fi
@@ -1613,7 +1714,7 @@ while :; do
   if (( wdone == wtot )); then
     wave_end "$cw"; rc=$?
     case "$rc" in
-      0) continue ;;
+      0|3) continue ;;
       2) final_gate; FINISHED=1; break ;;
       *) STOP_REASON="escalade slice-review — voir $INBOX"; continue ;;
     esac

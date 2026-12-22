@@ -33,11 +33,13 @@ Independently of the grade: if the task changes behavior a user or caller
 observes, it gets a `verify:` line.
 
 ### 3. Reversibility — what does a bad run cost?
-- **A**: Fully contained in a branch; `git branch -D` undoes everything.
+- **A**: Fully contained in a branch; `git branch -D` undoes everything —
+  including deleting tracked files with `git rm` (dead code, old docs).
 - **B**: Contained but expensive to review if wrong (huge diffs).
 - **C**: Touches shared state that's awkward to roll back (lockfiles,
   generated code committed elsewhere, CI config).
-- **D**: Irreversible or external: history rewrite, deletion, prod, secrets,
+- **D**: Irreversible or external: history rewrite, deleting what git cannot
+  restore (untracked or ignored data, other repos, DB rows), prod, secrets,
   live DB, team coordination. → `owner`, no exceptions.
 
 ### 4. Groundedness — does the doc match the repo?

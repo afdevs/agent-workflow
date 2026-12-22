@@ -93,7 +93,12 @@ first.
 
 ## Step 4 — Ask once
 
-One message, three parts:
+**Unattended (plan mode, chain mode): skip this step entirely.** Nobody will
+answer: write the rows to `.agent/DECISIONS.md` (`open` in plan mode,
+`deferred` in chain mode), go on with the recommended defaults, and end with
+your STAGE/CHAIN line. Never end a turn with a question.
+
+Interactive triage only — one message, three parts:
 
 1. **Setup** — queue mode (local / github / gitlab, with your recommendation
    and why), integration branch, anything about the run itself.

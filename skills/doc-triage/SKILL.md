@@ -74,8 +74,10 @@ Produce a short assessment for the user:
 - Items too big (need splitting — say into roughly how many)
 - Items with no honest gate (the gate exists but wouldn't prove the work,
   or no verification command exists at all)
-- Items that are irreversible or outside the repo (prod, history, deletion,
-  secrets) — these will be classified `owner` no matter what
+- Items that are irreversible or outside the repo (prod, history, deleting
+  what git cannot restore, secrets) — these will be classified `owner` no
+  matter what. Deleting tracked files on the task branch (`git rm`) is not:
+  dropping the branch restores them
 - Items touching money, security, personal data or legal wording — these get
   a `sensitive:` tag and reinforced skeptics
 - Claims in the doc that contradict the actual repo state
@@ -187,7 +189,7 @@ Finish by telling the user what gate 1 consists of: answer any open rows in
 ## Plan mode — from the team's specs, unattended
 
 `agent plan` runs a planning team before you: an analyst (brief), a researcher,
-a product manager (PRD with FR-n ids, epics E-n and milestones M-n), a UX
+a product manager (PRD with FR-n ids, epics E1… and milestones M1…), a UX
 designer, and an architect (architecture + ADRs). Then it invokes this skill in
 plan mode. The prompt says `PLAN STAGE: planner` and names the spec folder.
 Everything in the three phases applies, except that **you can ask nothing —
@@ -207,7 +209,9 @@ the owner answers the ledger at gate 1, which comes right after you**:
   the repository, which beats any of them on what currently exists. Read
   `.agent/DECISIONS.md`: the team already logged its questions there.
 - Phase 1 as usual, against the repo. The PRD's milestones are the waves —
-  keep their ids (M1 → wave 1) and their order; M1 is the vertical slice.
+  keep their order (M1 → wave 1, M2 → wave 2); M1 is the vertical slice. The
+  `wave:` field and the wave column of WAVES.md are **bare integers**
+  (`wave: 1`, `| 1 | … |`), never `M1`.
   Report any milestone that is not vertical, any FR without acceptance
   criteria, and any contradiction between PRD, ADRs and repo in
   PLAN-SUMMARY.md § Doc drift.
@@ -222,8 +226,8 @@ the owner answers the ledger at gate 1, which comes right after you**:
   quality gates (verified, or created by an M1 ticket — the smoke path rule
   applies); and `.agent/PLAN-SUMMARY.md`, which opens with links to the spec
   folder and the ADRs and contains a **coverage table** (FR → tickets or
-  milestone). Keep GATES.md's `plan`, `spec_dir`, `adr_dir` and
-  `decision_gate` keys unchanged.
+  milestone). Keep GATES.md's `plan`, `spec_dir`, `adr_dir`, `project`,
+  `prototype`, `plan_team` and `decision_gate` keys unchanged.
 - Tickets quote what the developer needs from the specs (the acceptance
   criteria of the FRs they cover, the contract from the architecture, the
   relevant ADR decision) — the developer reads the ticket first and the specs
@@ -335,8 +339,9 @@ finished.
   nothing to smoke. Slice vertically.
 - Gates written as prose ("verify the view still works"). A gate is a shell
   command with an exit code, nothing else. A `verify:` line is not a gate.
-- Classifying by effort instead of risk. A trivial `rm -rf docs/old/` is
-  `owner`; a grueling 400-error type-triage is `auto`. Risk = reversibility ×
+- Classifying by effort instead of risk. A trivial `rm -rf uploads/`
+  (untracked data) is `owner`; `git rm -r docs/old/` and a grueling 400-error
+  type-triage are `auto`. Risk = reversibility ×
   blast radius, not difficulty.
 - A runnable task that depends on an `owner` task. The loop never waits for a
   human mid-run; restructure so the owner step comes after gate 2.

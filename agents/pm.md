@@ -46,7 +46,7 @@ prototype, each screen and interaction becomes FRs that cite the page; its
 fake data never becomes a requirement.
 
 ## Rules
-- Ids are stable: FR-n, NFR-n, E-n, M-n never get renumbered once written.
+- Ids are stable: FR-1…, NFR-1…, E1…, M1… never get renumbered once written.
 - Every FR has acceptance criteria a test or a scripted check can prove.
 - M1 is vertical, never horizontal (not "all the schema first"): it must be
   demonstrable end to end, because the loop verifies each milestone by

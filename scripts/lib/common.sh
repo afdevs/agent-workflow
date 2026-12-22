@@ -46,8 +46,18 @@ else
 fi
 
 # ------------------------------------------------------------- front-matter ---
+# Les agents écrivent ces fichiers : on tolère ce qu'ils copient du modèle —
+# commentaire de fin de ligne (« deps: a  # note »), liste YAML (« [a, b] »),
+# guillemets, « none ». Sauf pour les valeurs libres : gate et verify (des
+# commandes, « [ -f x ] » en est une), title.
 fm() { # fm <file> <key> — la valeur peut contenir des ':'
-  sed -n '2,/^---$/p' "$1" 2>/dev/null | tr -d '\r' | grep -m1 "^$2:" | sed "s/^$2: *//; s/ *\$//"
+  local v
+  v="$(sed -n '2,/^---$/p' "$1" 2>/dev/null | tr -d '\r' | grep -m1 "^$2:" | sed "s/^$2:[[:space:]]*//; s/[[:space:]]*\$//")"
+  case "$2" in gate|verify|title) printf '%s\n' "$v"; return ;; wave) v="${v#[Mm]}" ;; esac
+  v="$(printf '%s\n' "$v" | sed -E 's/[[:space:]]+#([[:space:]].*)?$//; s/^\[(.*)\]$/\1/; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+  # « none » vide une LISTE (deps: none) ; ailleurs c'est une valeur (research: none).
+  case "$2" in deps|decisions|covers|sensitive|ref|epic) [[ "$v" =~ ^(none|null|~|-)$ ]] && v="" ;; esac
+  printf '%s\n' "$v"
 }
 
 # Politique centrale : front-matter de .agent/GATES.md. Les commentaires de fin
@@ -120,7 +130,13 @@ task_file() { # task_file <id> → chemin, vide si inconnu
 # queue — appelé à chaque tour de boucle, il doit rester bon marché.
 task_table() {
   task_files | tr '\n' '\0' | xargs -0 awk '
-    function val(line, key) { sub("^" key ":[ ]*", "", line); sub(/[ ]+$/, "", line); return line }
+    function val(line, key) {
+      sub("^" key ":[ \t]*", "", line); sub(/[ \t]+#([ \t].*)?$/, "", line); sub(/[ \t]+$/, "", line)
+      if (line ~ /^\[.*\]$/) line = substr(line, 2, length(line) - 2)
+      gsub(/["\047]/, "", line); sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
+      if (line ~ /^(none|null|~)$/) line = ""
+      if (key == "wave") sub(/^[Mm]/, "", line)
+      return line }
     function out() { if (f != "") printf "T\t%s\t%s\t%s\t%s\t%s\n", id, risk, wave, deps, f }
     FNR == 1 { out(); f = FILENAME; id = risk = wave = deps = ""; stop = 0; next }
     { sub(/\r$/, "") }
@@ -231,6 +247,22 @@ resolve_claude_profile() { # → 1 si AGENT_CLAUDE_CONFIG_DIR est invalide ; pos
   fi
   return 0
 }
+# Le profil que la boucle va utiliser est-il connecté ? → 0 oui | 1 non | 2 inconnu
+claude_logged_in() {
+  local j; j="$(claude auth status 2>/dev/null)" || return 2
+  printf '%s' "$j" | grep -qE '"loggedIn"[[:space:]]*:[[:space:]]*true' && return 0
+  printf '%s' "$j" | grep -qE '"loggedIn"[[:space:]]*:[[:space:]]*false' && return 1
+  return 2
+}
+# Les autres profils connectés de la machine, pour le conseil.
+claude_profiles_hint() {
+  local d out=""
+  for d in "$HOME"/.claude-*; do
+    [[ -d "$d" && -f "$d/.claude.json" ]] && grep -q '"oauthAccount"' "$d/.claude.json" 2>/dev/null && out="$out $d"
+  done
+  [[ -n "$out" ]] && echo "profil(s) connecté(s) ici :$out — export AGENT_CLAUDE_CONFIG_DIR=<l'un d'eux> (dans ~/.zshrc)"
+  return 0
+}
 claude_account() { # -> "email (org)" | "unknown"
   local j mail org
   j="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/}"; j="${j:-$HOME/}.claude.json"
@@ -283,11 +315,21 @@ push_owned_branch() { # push_owned_branch <branche>
   esac
   is_protected_branch "$b" && { echo "push refusé : '$b' est protégée" >&2; return 2; }
   git remote get-url "$PUSH_REMOTE" >/dev/null 2>&1 || return 3
+  # Lease sur l'état RÉEL du remote (une branche supprimée par GitHub après
+  # fusion ne laisse pas un suivi périmé qui ferait refuser le push).
+  git fetch --quiet --prune "$PUSH_REMOTE" "+refs/heads/$b:refs/remotes/$PUSH_REMOTE/$b" >/dev/null 2>&1 \
+    || git update-ref -d "refs/remotes/$PUSH_REMOTE/$b" 2>/dev/null
   git push --quiet --force-with-lease="refs/heads/$b" "$PUSH_REMOTE" "refs/heads/$b:refs/heads/$b" 2>&1
+}
+# Vivant ET c'est bien un runner (ou un de ses workers, même commande) : après
+# un reboot ou un kill -9, un pid réattribué à un autre processus ne bloque ni
+# la relance ni une vague.
+runner_alive() { # runner_alive <pid>
+  [[ -n "${1:-}" ]] && kill -0 "$1" 2>/dev/null && ps -p "$1" -o command= 2>/dev/null | grep -q 'autorun-queue'
 }
 runner_pid() { # pid du runner de CE dépôt s'il tourne, vide sinon
   local p; p="$(cat "$STATE_DIR/runner.pid" 2>/dev/null)"
-  [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null && echo "$p"
+  runner_alive "$p" && echo "$p"
 }
 
 # -------------------------------------------------------------- PR / MR ---
@@ -300,15 +342,16 @@ pr_platform_init() {
   local url; url="$(git remote get-url "$PUSH_REMOTE" 2>/dev/null)"
   _PR_PLATFORM=none
   case "$url" in
-    *github*) command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 && _PR_PLATFORM=github ;;
+    # --active : un autre compte (inactif, autre hôte) en panne ne doit pas tout couper
+    *github*) command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com --active >/dev/null 2>&1 && _PR_PLATFORM=github ;;
     *gitlab*) command -v glab >/dev/null 2>&1 && glab auth status >/dev/null 2>&1 && _PR_PLATFORM=gitlab ;;
   esac
   # gh devine le dépôt d'après les remotes, et refuse de choisir quand il y en a
   # plusieurs : on lui désigne celui du push, une fois pour toutes.
   if [[ "$_PR_PLATFORM" == github && -z "${GH_REPO:-}" ]]; then
     case "$url" in
-      *github.com[:/]*/*)
-        url="${url#*github.com[:/]}"; url="${url%.git}"
+      *github.com*[:/]*/*)
+        url="${url#*github.com}"; url="${url#*[:/]}"; url="${url%.git}"
         [[ "$url" == */* ]] && export GH_REPO="$url" ;;
     esac
   fi
@@ -393,10 +436,10 @@ waves_table() { # wave slice source status
   awk -F'|' '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     !/^[ \t]*\|/ { hdr = 0; next }
-    { n = 0; for (i = 2; i < NF; i++) c[++n] = trim($i) }
-    !hdr { delete col; for (i = 1; i <= n; i++) col[tolower(c[i])] = i; hdr = ("wave" in col); next }
+    { sub(/\r$/, ""); n = 0; for (i = 2; i <= NF; i++) c[++n] = trim($i); if (n > 0 && c[n] == "") n-- }
+    !hdr { delete col; for (i = 1; i <= n; i++) { h = tolower(c[i]); if (h == "vague" || h == "milestone" || h == "jalon") h = "wave"; if (h == "statut") h = "status"; col[h] = i }; hdr = ("wave" in col); next }
     c[1] ~ /^:?-+:?$/ { next }
-    { w = c[col["wave"]]; if (w !~ /^[0-9]+$/) next
+    { w = c[col["wave"]]; sub(/^[Mm]/, "", w); if (w !~ /^[0-9]+$/) next
       printf "%s\t%s\t%s\t%s\n", w, c[col["slice"]], c[col["source"]], tolower(c[col["status"]]) }' "$WAVES"
 }
 wave_slice() { waves_table | awk -F'\t' -v w="$1" '$1 == w { print $2; exit }'; }
@@ -405,15 +448,18 @@ epic_table() { # epic title wave covers
   awk -F'|' '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     !/^[ \t]*\|/ { hdr = 0; next }
-    { n = 0; for (i = 2; i < NF; i++) c[++n] = trim($i) }
+    { sub(/\r$/, ""); n = 0; for (i = 2; i <= NF; i++) c[++n] = trim($i); if (n > 0 && c[n] == "") n-- }
     !hdr { delete col; for (i = 1; i <= n; i++) col[tolower(c[i])] = i; hdr = ("epic" in col); next }
     c[1] ~ /^:?-+:?$/ { next }
     { e = c[col["epic"]]; if (e == "") next
       printf "%s\t%s\t%s\t%s\n", e, c[col["title"]], c[col["wave"]], c[col["covers"]] }' "$EPICS"
 }
 _tk_num_from_url() { grep -oE '/(issues|pull)/[0-9]+' | grep -oE '[0-9]+$' | tail -n1; }
-_tk_find() { # _tk_find <préfixe-de-titre> → numéro d'une issue existante (toutes, même fermées)
-  gh issue list --state all --limit 20 --search "\"$1\" in:title" --json number,title \
+# Recherche par libellé + jalon (le jalon porte le nom du plan et la vague) :
+# pas l'index de recherche (en retard, limité), et jamais l'issue homonyme
+# d'un autre plan.
+_tk_find() { # _tk_find <préfixe-de-titre> <libellé> [titre du jalon] → numéro existant
+  gh issue list --state all --label "$2" ${3:+--milestone "$3"} --limit 1000 --json number,title \
     --jq ".[] | select(.title | startswith(\"$1\")) | .number" 2>/dev/null | head -n1
 }
 tk_labels() {
@@ -434,8 +480,13 @@ tk_milestone() { # tk_milestone <vague> → titre du jalon (créé au besoin)
   prefix="$(plan_name) · M$w"
   title="$prefix — $(wave_slice "$w" | tr -d '"')"; [[ "$title" == *"— " ]] && title="$prefix"
   n="$(gh api "repos/{owner}/{repo}/milestones?state=all&per_page=100" \
-        --jq ".[] | select(.title == \"$prefix\" or (.title | startswith(\"$prefix \"))) | \"\(.number)\t\(.title)\"" 2>/dev/null | head -n1)"
-  if [[ -n "$n" ]]; then title="${n#*"$TAB"}"; n="${n%%"$TAB"*}"
+        --jq ".[] | select(.title == \"$prefix\" or (.title | startswith(\"$prefix \"))) | \"\(.number)\t\(.state)\t\(.title)\"" 2>/dev/null | head -n1)"
+  if [[ -n "$n" ]]; then
+    title="${n#*"$TAB"}"; title="${title#*"$TAB"}"
+    # Fermé (vague vérifiée, puis replanifiée) : on le rouvre, sinon
+    # `gh issue create --milestone` ne le trouve pas.
+    [[ "$n" == *"${TAB}closed${TAB}"* ]] && gh api -X PATCH "repos/{owner}/{repo}/milestones/${n%%"$TAB"*}" -f state=open >/dev/null 2>&1
+    n="${n%%"$TAB"*}"
   else
     n="$(gh api "repos/{owner}/{repo}/milestones" -f title="$title" \
           -f description="Vague $w du plan $(plan_name) — tickets exécutés par agent-workflow, release PR à la vérification." \
@@ -452,7 +503,8 @@ tk_epic() { # tk_epic <E> → numéro de l'issue d'épopée (créée au besoin)
   row="$(epic_table | awk -F'\t' -v e="$e" '$1 == e { print; exit }')"
   [[ -z "$row" ]] && return 1
   IFS="$US" read -r _ title w covers <<<"$(printf '%s' "$row" | as_us)"
-  n="$(_tk_find "[$e] ")"
+  ms=""; [[ "$w" =~ ^[0-9]+$ ]] && ms="$(tk_milestone "$w")"
+  n="$(_tk_find "[$e] " epic "$ms")"
   if [[ -z "$n" ]]; then
     body="$TK_DIR/epic-$e.md"
     { echo "> 🤖 Épopée tenue par la boucle agent-workflow — source : \`$EPICS\`."
@@ -463,7 +515,6 @@ tk_epic() { # tk_epic <E> → numéro de l'issue d'épopée (créée au besoin)
       echo
       echo "Ses tickets sont ses sous-issues ; elle se ferme quand le dernier est fusionné."
     } > "$body"
-    ms=""; [[ "$w" =~ ^[0-9]+$ ]] && ms="$(tk_milestone "$w")"
     n="$(gh issue create --title "[$e] $title" --label epic --body-file "$body" ${ms:+--milestone "$ms"} 2>/dev/null | _tk_num_from_url)"
   fi
   [[ "$n" =~ ^[0-9]+$ ]] || return 1
@@ -488,11 +539,11 @@ tk_task_body() { # tk_task_body <fichier> <n-épopée>
 tk_task() { # tk_task <id> <fichier> → numéro de l'issue du ticket (créée au besoin)
   local id="$1" f="$2" c="$STATE_DIR/tasks/num-$1" n ep="" epn="" ms="" w risk dbid
   [[ -s "$c" ]] && { cat "$c"; return 0; }
-  n="$(_tk_find "[$id] ")"
+  w="$(fm "$f" wave)"; ms="$(tk_milestone "${w:-1}")"
+  n="$(_tk_find "[$id] " "agent:task" "$ms")"
   if [[ -z "$n" ]]; then
-    w="$(fm "$f" wave)"; risk="$(fm "$f" risk)"; ep="$(fm "$f" epic)"
+    risk="$(fm "$f" risk)"; ep="$(fm "$f" epic)"
     [[ -n "$ep" && "$ep" != - ]] && epn="$(tk_epic "$ep")"
-    ms="$(tk_milestone "${w:-1}")"
     tk_task_body "$f" "$epn" > "$TK_DIR/task-$id.md"
     n="$(gh issue create --title "[$id] $(fm "$f" title)" --label "agent:task" --label "risk:${risk:-auto}" \
           --body-file "$TK_DIR/task-$id.md" ${ms:+--milestone "$ms"} \
@@ -614,7 +665,9 @@ gate_unresolved() { # gate_unresolved <gate> → " cmd1 npm:script2" ou vide
       test|'['|true|false|cd|echo|printf|exit|bash|sh) ;;
       *) command -v "$w" >/dev/null 2>&1 || out="$out $w" ;;
     esac
-  done < <(printf '%s\n' "$gate" | awk '{ gsub(/&&|\|\||;|\|/, "\n"); print }')
+  # Les chaînes entre guillemets (regex, code python…) ne sont pas des commandes :
+  # on les vide avant de couper sur && || ; |.
+  done < <(printf '%s\n' "$gate" | sed -E "s/'[^']*'/''/g; s/\"[^\"]*\"/\"\"/g" | awk '{ gsub(/&&|\|\||;|\|/, "\n"); print }')
   echo "$out"
 }
 
@@ -652,11 +705,14 @@ preflight() {
   else
     [[ -n "$PROFILE_NOTE" ]] && pf warn "${PROFILE_NOTE#⚠ }"
     b="$(claude_account)"
-    if [[ "$b" == unknown ]]; then pf warn "profil Claude sans compte lisible (${CLAUDE_CONFIG_DIR:-défaut}) — claude puis /login ?"
-    else pf ok "compte dépensé : $b"; fi
+    claude_logged_in; n=$?
+    if (( n == 1 )); then
+      pf fail "profil Claude ${CLAUDE_CONFIG_DIR:-par défaut (~/.claude)} NON CONNECTÉ — chaque agent échouerait. $(claude_profiles_hint)"
+    elif [[ "$b" == unknown ]]; then pf warn "profil Claude sans compte lisible (${CLAUDE_CONFIG_DIR:-défaut}) — claude puis /login ?"
+    else pf ok "compte : $b$( (( n == 0 )) && echo ' — connecté')"; fi
   fi
   case "$QUEUE_MODE" in
-    github) if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then pf ok "gh authentifié"; else pf fail "QUEUE_MODE=github : gh absent ou non authentifié"; fi ;;
+    github) if command -v gh >/dev/null && gh auth status --hostname github.com --active >/dev/null 2>&1; then pf ok "gh authentifié"; else pf fail "QUEUE_MODE=github : gh absent ou non authentifié"; fi ;;
     gitlab) if command -v glab >/dev/null && glab auth status >/dev/null 2>&1; then pf ok "glab authentifié"; else pf fail "QUEUE_MODE=gitlab : glab absent ou non authentifié"; fi ;;
   esac
   b="$(pr_mode)"

@@ -22,6 +22,8 @@ VERDICT line) is binding. In addition, always check:
   cannot fail proves nothing.
 - **Safety.** Authorization, input validation, secrets, injection, data loss,
   money arithmetic, migrations that cannot roll back.
+- **Deletions.** Every deleted file is within the ticket's scope and nothing
+  still references it; a deletion outside the scope is Blocking.
 - **Rules.** A business rule that is hard-coded instead of the ledger's
   parametric default, or a missing `INDICATIVE(<id>)` marker.
 - **Reference.** When the ticket has `ref:` (a prototype page), compare: a

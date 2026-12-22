@@ -92,7 +92,8 @@ utile, pas d'interface) : pas de cérémonie pour un petit changement.
 ```bash
 agent plan <sources…>    # l'équipe planifie, sans te poser de question
 agent decisions          # le lot de décisions à trancher
-agent approve            # porte ① : approuver, publier jalons/épopées/tickets sur GitHub
+agent approve [--yes]    # porte ① : approuver, publier jalons/épopées/tickets sur GitHub
+                         #   (--yes : sans confirmation, requis hors terminal interactif)
 agent run                # la boucle de livraison (préflight d'abord)
 agent status             # où j'en suis + quoi faire maintenant   ← EN CAS DE DOUTE : ÇA
 
@@ -118,6 +119,11 @@ git clone <remote>/agent-workflow ~/tools/agent-workflow
 echo 'export PATH="$HOME/tools/agent-workflow/scripts:$PATH"' >> ~/.zshrc && source ~/.zshrc
 brew install coreutils jq        # macOS
 gh auth login                    # PR, issues, jalons (ou glab auth login : PR/MR seulement)
+
+# Le compte Claude de la boucle : par défaut le profil ~/.claude. Si ton compte
+# connecté est ailleurs (ex. ~/.claude-work), épingle-le — sinon chaque agent
+# échoue (« Not logged in ») ; agent preflight le vérifie :
+echo 'export AGENT_CLAUDE_CONFIG_DIR=$HOME/.claude-work' >> ~/.zshrc
 
 # Optionnel, pour l'usage interactif dans Claude Code :
 ln -s ~/tools/agent-workflow/skills/doc-triage ~/.claude/skills/doc-triage
@@ -200,7 +206,7 @@ Une règle découverte en cours de route est traitée pareil
 ├── EPICS.md          # les épopées                      → committé
 ├── PROGRESS.md       # journal des agents               → committé
 ├── HUMAN-INBOX.md    # parqués, owner, escalades        → committé
-└── run/              # état, logs, coûts, PR, tracker   → jamais committé
+└── run/              # état, logs, durées, PR, tracker  → jamais committé
 docs/specs/<plan>/    # input, brief, research, prd, ux, architecture → committé
 docs/adr/             # les ADR (ou le dossier d'ADR existant du dépôt)
 ```
@@ -278,8 +284,9 @@ depuis. Un PR de release englobe les précédents non fusionnés.
 
 ## Ce que l'agent ne fera JAMAIS tout seul
 
-Deploys, suppressions de fichiers, réécriture d'historique git, migrations en
-prod, secrets, push. Bloqués mécaniquement (`--disallowedTools`) ou classés
+Deploys, suppressions que git ne sait pas rendre (`rm` est bloqué ; supprimer un
+fichier suivi avec `git rm`, sur la branche du ticket, reste permis et relu),
+réécriture d'historique git, migrations en prod, secrets, push. Bloqués mécaniquement (`--disallowedTools`) ou classés
 `owner` au triage ; l'équipe de planification n'a ni commit ni push. Le push
 est fait par l'orchestrateur, jamais vers une branche protégée
 (`PROTECTED_BRANCHES`, le tronc compris) ; il ne force (`--force-with-lease`)
@@ -420,7 +427,7 @@ dépôt, décision structurelle sans défaut défendable), c'est un slice-review
 - **Rate limits** : détection de la limite, attente jusqu'au reset annoncé,
   partagée entre tous les workers. C'est une attente, pas un contournement.
 - **`--disallowedTools`** : `git push`, `filter-repo`, `reset`, `rebase`,
-  `rm`, `supabase *` bloqués mécaniquement. Les sceptiques et la vérification
+  `rm`, `supabase *` bloqués mécaniquement (`git rm` reste permis aux développeurs). Les sceptiques et la vérification
   n'ont pas Write/Edit, et tout ce qu'ils modifieraient est annulé ; l'équipe
   de planification n'a ni commit, ni push, ni checkout.
 - **Parking** : une tâche qui échoue (gate, sceptiques, vérification) est
@@ -459,7 +466,7 @@ tail -f .agent/run/queue.log
 
 Sans coreutils, le runner fonctionne en mode dégradé (annoncé au démarrage) :
 attente forfaitaire au lieu de l'heure exacte de reset, pas de kill des agents
-bloqués. Sans jq : suivi des coûts désactivé (mode local seulement).
+bloqués. Sans jq, python3 lit les sorties des agents (l'un des deux est requis).
 
 **Choisir le compte Claude** — par défaut la boucle utilise le **profil par
 défaut de Claude Code**, quel que soit le `CLAUDE_CONFIG_DIR` du shell qui la
