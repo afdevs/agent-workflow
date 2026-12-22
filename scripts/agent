@@ -308,7 +308,6 @@ cmd_status() {
     echo "   ${c_dim}attendu : $KNOWN_STATES — agent run ignore tout le reste${c_0}"
     echo "   ${c_dim}corrige :  echo done > $STATE_DIR/state/<id>${c_0}"
   fi
-  [[ -f "$STATE_DIR/cost_usd" ]] && echo "${c_b}COÛT${c_0}      \$$(cat "$STATE_DIR/cost_usd")"
 
   if [[ -n "$(runner_pid)" ]]; then
     echo "${c_b}EN COURS${c_0}  ${c_ok}●${c_0} ${nrun} agent(s) :${running:- démarrage...}${ready:+ · $ready à intégrer}"

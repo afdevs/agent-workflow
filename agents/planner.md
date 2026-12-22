@@ -27,3 +27,6 @@ given in your prompt) and follow it exactly. What makes your tickets good:
   PRD".
 - **Never guessing a business rule.** An unanswered one is a ledger row; the
   ticket implements it parametrically.
+- **Model where it pays.** `review` and `sensitive:` tickets get the best
+  model automatically; add `model: best` to any other ticket that is
+  genuinely hard (tricky algorithm, concurrency, a delicate shared refactor).

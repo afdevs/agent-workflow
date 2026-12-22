@@ -20,7 +20,7 @@
 #                    n'attend pas
 #
 # Seule escalade en cours de route : slice-review — une vague qui ne se vérifie pas.
-# Le reste (échec, limite d'usage, budget, crash) se gère seul : parking sur
+# Le reste (échec, limite d'usage, crash) se gère seul : parking sur
 # parked/<id>, sommeil jusqu'au reset, plafonds, reprise des worktrees.
 #
 # Requiert : bash 3.2+, git, claude ; jq ou python3 ; timeout et GNU date conseillés.
@@ -39,7 +39,7 @@ GNU_DATE=1; "$DATE_BIN" -u -d "today 12:00" +%s >/dev/null 2>&1 || GNU_DATE=0
 # timeout: coreutils (gtimeout on macOS via brew); degrade to no-timeout if absent
 TIMEOUT_BIN=""; for _t in timeout gtimeout; do command -v "$_t" >/dev/null 2>&1 && { TIMEOUT_BIN="$_t"; break; }; done
 run_to() { local d="$1"; shift; if [[ -n "$TIMEOUT_BIN" ]]; then "$TIMEOUT_BIN" "$d" "$@"; else "$@"; fi; }
-# jq: required for github/gitlab modes; optional in local mode (cost tracking only)
+# jq: required for github/gitlab modes; optional in local mode
 HAS_JQ=1; command -v jq >/dev/null 2>&1 || HAS_JQ=0
 # ────────────────────────────────────────────────────────────────────────────
 
@@ -60,12 +60,12 @@ INBOX="${INBOX:-.agent/HUMAN-INBOX.md}"
 # shellcheck source=lib/common.sh
 source "$HERE/lib/common.sh"
 
-MODEL="${MODEL:-sonnet}"
+MODEL="${MODEL:-sonnet}"                   # tickets courants : rapide
+BEST_MODEL="${BEST_MODEL:-opus}"           # là où la qualité paie : planification, tickets
+                                           # review/sensibles, 2e tentative, ticket model: best
 MAX_TURNS="${MAX_TURNS:-150}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-2}"          # per task, before parking it
 CONSEC_FAIL_LIMIT="${CONSEC_FAIL_LIMIT:-3}" # consecutive parked tasks -> stop (systemic failure)
-BUDGET_PER_RUN="${BUDGET_PER_RUN:-5.00}"
-BUDGET_TOTAL="${BUDGET_TOTAL:-40.00}"
 RUN_TIMEOUT="${RUN_TIMEOUT:-30m}"
 DEFAULT_BACKOFF="${DEFAULT_BACKOFF:-300}"
 MAX_BACKOFF="${MAX_BACKOFF:-21600}"
@@ -74,7 +74,7 @@ ALLOWED_TOOLS="${ALLOWED_TOOLS:-Read,Write,Edit,Glob,Grep,Bash}"
 DISALLOWED_TOOLS="${DISALLOWED_TOOLS:-Bash(git push:*),Bash(git filter-repo:*),Bash(git reset:*),Bash(git rebase:*),Bash(rm:*),Bash(git rm:*),Bash(supabase:*),WebFetch}"
 
 # ─── parallélisme & intégration ──────────────────────────────────────────────
-PARALLEL="${PARALLEL:-2}"                  # tâches simultanées, chacune dans son worktree
+PARALLEL="${PARALLEL:-4}"                  # tâches simultanées, chacune dans son worktree
 [[ "$PARALLEL" =~ ^[1-9][0-9]*$ ]] || { echo "PARALLEL doit être un entier ≥ 1 (reçu : $PARALLEL)" >&2; exit 1; }
 GATE_TIMEOUT="${GATE_TIMEOUT:-15m}"
 SETUP_TIMEOUT="${SETUP_TIMEOUT:-20m}"      # installation des dépendances d'un worktree
@@ -92,12 +92,12 @@ VERIFY_TURNS="${VERIFY_TURNS:-60}"
 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-20m}"
 VERIFY_STRICT="${VERIFY_STRICT:-0}"        # 1 : « impossible à exercer ici » compte comme un échec
 # ─── enchaînement des vagues ─────────────────────────────────────────────────
-CHAIN_MODEL="${CHAIN_MODEL:-$MODEL}"
+CHAIN_MODEL="${CHAIN_MODEL:-$BEST_MODEL}"
 CHAIN_TURNS="${CHAIN_TURNS:-120}"
 CHAIN_TIMEOUT="${CHAIN_TIMEOUT:-45m}"
 REVIEW_TOOLS="Read,Glob,Grep,Bash"         # relecteurs : jamais Write/Edit
 # ─── l'équipe de planification (agent plan) ──────────────────────────────────
-PLAN_MODEL="${PLAN_MODEL:-$MODEL}"
+PLAN_MODEL="${PLAN_MODEL:-$BEST_MODEL}"
 PLAN_TURNS="${PLAN_TURNS:-120}"
 PLAN_TIMEOUT="${PLAN_TIMEOUT:-45m}"
 PLAN_TOOLS="${PLAN_TOOLS:-Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch}"
@@ -111,7 +111,6 @@ if ! resolve_claude_profile; then
 fi
 
 LOG="$STATE_DIR/queue.log"
-COST_FILE="$STATE_DIR/cost_usd"
 OUT_JSON="$STATE_DIR/last.json"
 OUT_ERR="$STATE_DIR/last.err"
 RL_FILE="$STATE_DIR/rl_until"
@@ -122,7 +121,6 @@ RUN_DIR="$STATE_DIR/logs/_orchestrator"
 LAST_JSON=""; LAST_ERR=""
 
 mkdir -p "$STATE_DIR"/{state,workers,result,base,attempts,resume,crashes,conflicts,review,verify,indicative,pr,waves,locks,logs} "$RUN_DIR"
-[[ -f "$COST_FILE" ]] || echo "0" > "$COST_FILE"
 [[ -f "$INBOX" ]] || { mkdir -p "$(dirname "$INBOX")"; printf '# Human inbox\n\nTasks the agent could not or must not do.\n\n' > "$INBOX"; }
 
 LOG_TAG=""
@@ -133,7 +131,6 @@ for b in claude git; do command -v "$b" >/dev/null || { echo "missing: $b" >&2; 
 (( GNU_DATE )) || log "⚠ no GNU date (macOS: brew install coreutils) — rate-limit sleeps use ${DEFAULT_BACKOFF}s backoff instead of exact reset time"
 if (( ! HAS_JQ )); then
   [[ "$QUEUE_MODE" != "local" ]] && { echo "QUEUE_MODE=$QUEUE_MODE requires jq" >&2; exit 1; }
-  log "⚠ jq missing — cost tracking disabled (budget cap inactive)"
 fi
 fallback_local() { # fallback_local <reason>
   log "⚠ QUEUE_MODE=$QUEUE_MODE unavailable: $1"
@@ -281,7 +278,7 @@ seconds_until_reset() {
   now=$("$DATE_BIN" -u +%s); (( target <= now )) && target=$("$DATE_BIN" -u -d "tomorrow $stamp" +%s)
   echo $(( target - now + RESET_BUFFER ))
 }
-# Pourquoi le CLI s'est arrêté, d'après l'event result : max_turns, max_budget…
+# Pourquoi le CLI s'est arrêté, d'après l'event result : max_turns…
 run_failure_reason() { # run_failure_reason [json] — défaut : la dernière course
   local r f="${1:-$OUT_JSON}"
   r=$(grep '"type":"result"' "$f" 2>/dev/null | tail -n1 \
@@ -320,31 +317,18 @@ rl_left() { local u; u="$(cat "$RL_FILE" 2>/dev/null || echo 0)"; echo $(( u - $
 lock() { local d="$STATE_DIR/locks/$1" i=0; while ! mkdir "$d" 2>/dev/null; do sleep 0.2; i=$(( i + 1 )); (( i > 150 )) && { rmdir "$d" 2>/dev/null; i=0; }; done; }
 unlock() { rmdir "$STATE_DIR/locks/$1" 2>/dev/null; }
 
-budget_left() { awk -v s="$(cat "$COST_FILE")" -v c="$BUDGET_TOTAL" 'BEGIN{exit !(s<c)}'; }
-record_cost() { # record_cost [json] — toute course terminée coûte, réussie ou non
-  local c src="${1:-$OUT_JSON}"
-  if (( HAS_JQ )); then
-    c=$(grep '"type":"result"' "$src" 2>/dev/null | tail -n1 | jq -r '.total_cost_usd // .cost_usd // 0' 2>/dev/null)
-  elif command -v python3 >/dev/null 2>&1; then
-    c=$(python3 - "$src" <<'PY' 2>/dev/null
-import json,sys
-c=0
-for line in open(sys.argv[1]):
-    try: d=json.loads(line)
-    except Exception: continue
-    if d.get("type")=="result": c=d.get("total_cost_usd") or d.get("cost_usd") or 0
-print(c)
-PY
-)
-  else
-    c=0
-  fi
-  [[ "$c" == "null" || -z "$c" ]] && c=0
-  lock cost   # plusieurs workers écrivent ce total
-  awk -v a="$(cat "$COST_FILE")" -v b="$c" 'BEGIN{printf "%.4f", a+b}' > "$COST_FILE.tmp.$$"
-  mv "$COST_FILE.tmp.$$" "$COST_FILE"
-  unlock cost
-  log "cost \$$c | total \$$(cat "$COST_FILE")"
+# Durée de chaque phase d'un ticket : journal, résumé, corps du PR.
+TIMING_FILE=""
+fmt_dur() { local t="$1"; if (( t >= 60 )); then printf '%dm%02d' $(( t / 60 )) $(( t % 60 )); else printf '%ds' "$t"; fi; }
+phase_time() { # phase_time <phase> <secondes>
+  [[ -n "$TIMING_FILE" ]] && printf '%s %s\n' "$1" "$2" >> "$TIMING_FILE"
+  return 0
+}
+timing_summary() { # timing_summary <fichier> → « dev 4m12 · gate 3s · relecture 2m40 · total 7m »
+  [[ -s "$1" ]] || return 0
+  awk '{ if (!($1 in t)) o[++n] = $1; t[$1] += $2; s += $2 }
+       function f(x) { return x >= 60 ? sprintf("%dm%02d", x / 60, x % 60) : sprintf("%ds", x) }
+       END { for (i = 1; i <= n; i++) printf "%s %s · ", o[i], f(t[o[i]]); printf "total %s", f(s) }' "$1"
 }
 
 # Le dernier message de l'agent. On le lit plutôt que le flux brut : les verdicts
@@ -377,7 +361,7 @@ verdict_rest() { # verdict_rest <texte> <CLÉ> — ce qui suit le mot du verdict
 
 # ------------------------------------------------------------ une course ---
 # run_agent <nom> <cwd> <modèle> <tours> <timeout> <outils> <prompt> [rôle]
-#   → code de sortie de claude ; 75 = budget total épuisé (rien lancé).
+#   → code de sortie de claude.
 # Le rôle (agents/<rôle>.md) s'ajoute au prompt système : c'est l'identité et la
 # méthode de l'agent ; le prompt, lui, porte la tâche.
 # Les limites d'usage s'attendent ICI : jamais décomptées des tentatives.
@@ -389,13 +373,12 @@ run_agent() {
   mkdir -p "$RUN_DIR"
   while :; do
     left="$(rl_left)"; (( left > 0 )) && sleep_until "$left"
-    budget_left || return 75
     ln -sfn "$PWD/$json" "$STATE_DIR/last.json" 2>/dev/null
     ( cd "$cwd" && run_to "$tmo" claude -p "$prompt" \
         --model "$model" --output-format stream-json --verbose \
         ${sys:+--append-system-prompt} ${sys:+"$sys"} \
         --allowedTools "$tools" --disallowedTools "$dis" \
-        --max-turns "$turns" --max-budget-usd "$BUDGET_PER_RUN" ) >"$json" 2>"$err"
+        --max-turns "$turns" ) >"$json" 2>"$err"
     rc=$?
     LAST_JSON="$json"; LAST_ERR="$err"; OUT_JSON="$json"; OUT_ERR="$err"
     combined="$(cat "$json" "$err" 2>/dev/null)"
@@ -413,7 +396,6 @@ run_agent() {
       sleep_until "$w"
       continue                 # a rate limit is not a failed attempt
     fi
-    record_cost "$json"
     return "$rc"
   done
 }
@@ -425,8 +407,6 @@ explain_failure() { # explain_failure <rc> <timeout> — pose FAIL_REASON
   case "$FAIL_REASON" in
     max_turns|error_max_turns)
       log "  ↳ MAX_TURNS=$MAX_TURNS épuisé — ce n'est PAS une limite d'usage ; relever MAX_TURNS" ;;
-    max_budget|error_max_budget)
-      log "  ↳ BUDGET_PER_RUN=\$$BUDGET_PER_RUN atteint sur cette course — relever BUDGET_PER_RUN" ;;
   esac
 }
 
@@ -489,6 +469,17 @@ review_package() { # review_package <wt> <base> — commits, fichiers, diff comp
 
 # Le nombre de sceptiques : explicite (skeptics:), sinon d'après la sensibilité
 # (argent, sécurité…) et le risque. Tous doivent échouer à réfuter.
+# Le modèle d'un appel : le meilleur quand ça compte, le rapide sinon.
+#   ticket model: <x> (best = BEST_MODEL)  >  risk: review ou sensitive:  >
+#   2e tentative / 2e correction (le rapide a échoué une fois)  >  défaut du rôle.
+task_model() { # task_model <task> <défaut> [n° de tentative ou de tour]
+  local m risk sens
+  m="$(fm "$1" model)"; risk="$(fm "$1" risk)"; sens="$(fm "$1" sensitive)"
+  case "$m" in best) echo "$BEST_MODEL"; return ;; ""|-|auto) ;; *) echo "$m"; return ;; esac
+  if [[ "$risk" == review || ( -n "$sens" && "$sens" != - ) ]]; then echo "$BEST_MODEL"; return; fi
+  if (( ${3:-1} >= 2 )); then echo "$BEST_MODEL"; return; fi
+  echo "$2"
+}
 skeptic_count() { # skeptic_count <task>
   local n risk sens
   n="$(fm "$1" skeptics)"; risk="$(fm "$1" risk)"; sens="$(fm "$1" sensitive)"
@@ -700,41 +691,59 @@ result() { # result <id> ready|park|requeue <raison> [constats]
 }
 
 # Les sceptiques, un par un, arrêt au premier qui réfute. → 0 | 1 (CHALLENGE_FINDINGS) | 75
+# Un relecteur, en sous-shell : son rapport dans skeptic<k>-r<tour>.md.
+skeptic_run() { # skeptic_run <k> <n> <lentille> <tour> <wt> <task-rel> <gate> <décisions>
+  local k="$1" n="$2" lens="$3" round="$4" wt="$5" trel="$6" gate="$7" dec="$8" tries=0 rc text
+  local out="$RUN_DIR/skeptic$k-r$round.md"
+  while :; do
+    tries=$(( tries + 1 ))
+    run_agent "skeptic$k-r$round" "$wt" "$(task_model "$TASK_FILE" "$SKEPTIC_MODEL")" "$SKEPTIC_TURNS" "$SKEPTIC_TIMEOUT" \
+      "$REVIEW_TOOLS" "$(skeptic_prompt "$lens" "$k" "$n" "$trel" "$gate" "$dec")" reviewer
+    rc=$?
+    text="$(result_text "$LAST_JSON")"
+    if (( rc != 0 )) && (( tries < 2 )); then
+      explain_failure "$rc" "$SKEPTIC_TIMEOUT"; log "relecteur $k sans verdict — relance"; continue
+    fi
+    break
+  done
+  # (pas d'apostrophe dans un ${…:-…} : bash 3.2 y ouvre une quote)
+  if [[ -n "$text" ]]; then printf '%s\n' "$text" > "$out"
+  else echo "(aucun texte : le relecteur n a pas abouti, rc=$rc)" > "$out"; fi
+}
+# Les relecteurs travaillent EN PARALLÈLE (lecture seule, même HEAD) : la
+# relecture dure autant que le plus lent, pas que leur somme. Tous les constats
+# des relecteurs qui réfutent partent ensemble au tour de correction.
 challenge() { # challenge <id> <task> <task-rel> <wt> <base> <gate> <décisions> <tour>
   local id="$1" task="$2" trel="$3" wt="$4" base="$5" gate="$6" dec="$7" round="$8"
-  local n lenses lens k=0 out text v pre rc tries
+  local n lenses lens k=0 out text v pre pids="" p bad=0 all="$RUN_DIR/findings-r$8.md"
   n="$(skeptic_count "$task")"; lenses="$(skeptic_lenses "$task" "$n")"
   mkdir -p "$wt/$STATE_DIR/review"
   review_package "$wt" "$base" > "$wt/$STATE_DIR/review/package.md"
+  pre="$(git -C "$wt" rev-parse HEAD)"
+  log "relecture : $n relecteur(s) en parallèle, modèle $(task_model "$task" "$SKEPTIC_MODEL") — $(echo "$lenses" | tr ' ' ',')"
   for lens in $lenses; do
-    k=$(( k + 1 )); out="$RUN_DIR/skeptic$k-r$round.md"; tries=0
-    while :; do
-      tries=$(( tries + 1 ))
-      pre="$(git -C "$wt" rev-parse HEAD)"
-      log "sceptique $k/$n — lentille $lens"
-      run_agent "skeptic$k-r$round" "$wt" "$SKEPTIC_MODEL" "$SKEPTIC_TURNS" "$SKEPTIC_TIMEOUT" \
-        "$REVIEW_TOOLS" "$(skeptic_prompt "$lens" "$k" "$n" "$trel" "$gate" "$dec")" reviewer
-      rc=$?
-      (( rc == 75 )) && return 75
-      restore_wt "$wt" "$pre" "le sceptique $k"
-      text="$(result_text "$LAST_JSON")"
-      if (( rc != 0 )) && (( tries < 2 )); then
-        explain_failure "$rc" "$SKEPTIC_TIMEOUT"; log "sceptique $k sans verdict — relance"; continue
-      fi
-      break
-    done
-    # (pas d'apostrophe dans un ${…:-…} : bash 3.2 y ouvre une quote)
-    [[ -n "$text" ]] || text="(aucun texte : le sceptique n'a pas abouti, rc=$rc)"
-    printf '%s\n' "$text" > "$out"
+    k=$(( k + 1 ))
+    skeptic_run "$k" "$n" "$lens" "$round" "$wt" "$trel" "$gate" "$dec" &
+    pids="$pids $!"
+  done
+  for p in $pids; do wait "$p"; done
+  restore_wt "$wt" "$pre" "les relecteurs"
+  : > "$all"; k=0
+  for lens in $lenses; do
+    k=$(( k + 1 )); out="$RUN_DIR/skeptic$k-r$round.md"
+    [[ -s "$out" ]] || echo "(aucun rapport)" > "$out"
+    text="$(cat "$out")"
     v="$(verdict_of "$text" VERDICT)"
     ticket_pr_note "$id" "$out" "🔎 Relecteur $k/$n — lentille **$lens** — tour $round : ${v:-aucun verdict lisible (compté comme réfuté)}" review
     if [[ "$v" == NOT_REFUTED ]]; then
-      log "✔ sceptique $k/$n ($lens) : non réfutée"
+      log "✔ relecteur $k/$n ($lens) : non réfutée"
     else
-      log "✘ sceptique $k/$n ($lens) : ${v:-aucun verdict lisible → réfutée (fail closed)}"
-      CHALLENGE_FINDINGS="$out"; return 1
+      log "✘ relecteur $k/$n ($lens) : ${v:-aucun verdict lisible → réfutée (fail closed)}"
+      bad=$(( bad + 1 ))
+      { echo "# Relecteur $k/$n — lentille $lens"; echo; cat "$out"; echo; } >> "$all"
     fi
   done
+  if (( bad > 0 )); then CHALLENGE_FINDINGS="$all"; return 1; fi
   echo "$n/$n non réfutée ($(echo "$lenses" | tr ' ' ',')), $round correction(s)" > "$STATE_DIR/review/$id"
   return 0
 }
@@ -744,10 +753,9 @@ verify_e2e() { # verify_e2e <id> <task-rel> <wt> <scénario> <tour>
   local id="$1" trel="$2" wt="$3" scen="$4" round="$5" pre rc text v why out="$RUN_DIR/verify-r$5.md"
   pre="$(git -C "$wt" rev-parse HEAD)"
   log "vérification de bout en bout : $scen"
-  run_agent "verify-r$round" "$wt" "$VERIFY_MODEL" "$VERIFY_TURNS" "$VERIFY_TIMEOUT" \
+  run_agent "verify-r$round" "$wt" "$(task_model "$TASK_FILE" "$VERIFY_MODEL")" "$VERIFY_TURNS" "$VERIFY_TIMEOUT" \
     "$REVIEW_TOOLS" "$(verify_prompt "$scen" "$trel")" qa
   rc=$?
-  (( rc == 75 )) && return 75
   restore_wt "$wt" "$pre" "le vérificateur"
   text="$(result_text "$LAST_JSON")"
   printf '%s\n' "${text:-(aucun rapport, rc=$rc)}" > "$out"
@@ -771,7 +779,9 @@ verify_e2e() { # verify_e2e <id> <task-rel> <wt> <scénario> <tour>
 worker() { # worker <id> <task> <wt>
   local id="$1" task="$2" wt="$3"
   local br gate scen base trel dec notes phase attempt rounds=0 rc findings="" kind="" glog cerr committed
-  LOG_TAG="$id"; RUN_DIR="$STATE_DIR/logs/$id"; mkdir -p "$RUN_DIR" "$wt/$STATE_DIR"
+  local t0 m
+  LOG_TAG="$id"; RUN_DIR="$STATE_DIR/logs/$id"; mkdir -p "$RUN_DIR" "$wt/$STATE_DIR" "$STATE_DIR/timing"
+  TIMING_FILE="$STATE_DIR/timing/$id"
   br="$(task_branch "$id")"; gate="$(fm "$task" gate)"; scen="$(fm "$task" verify)"
   [[ "$scen" == "-" ]] && scen=""
   base="$(cat "$STATE_DIR/base/$id" 2>/dev/null || git -C "$wt" merge-base HEAD "$INTEGRATION_BRANCH")"
@@ -782,9 +792,11 @@ worker() { # worker <id> <task> <wt>
   if [[ -n "${INDICATIVE_IDS// /}" ]]; then echo "${INDICATIVE_IDS# }" > "$STATE_DIR/indicative/$id"
   else rm -f "$STATE_DIR/indicative/$id"; fi
 
+  t0=$(date +%s)
   if ! setup_wt "$wt"; then
     result "$id" park "installation du worktree en échec ($(worktree_setup_cmd)) — voir $wt/$STATE_DIR/setup.log"; return
   fi
+  [[ -n "$(worktree_setup_cmd)" ]] && phase_time install $(( $(date +%s) - t0 ))
   notes=""
   [[ -f "$STATE_DIR/resume/$id" ]] && notes="$notes
 This worktree may hold partial work from an interrupted attempt: start with
@@ -804,11 +816,12 @@ as prior/$id. Redo it on top of the current code, reusing what still applies."
         if (( attempt > MAX_ATTEMPTS )); then
           result "$id" park "failed gate or agent after $MAX_ATTEMPTS attempts"; return
         fi
-        log "implémentation (tentative $attempt/$MAX_ATTEMPTS)"
-        run_agent "impl-a$attempt" "$wt" "$MODEL" "$MAX_TURNS" "$RUN_TIMEOUT" "$ALLOWED_TOOLS" \
+        m="$(task_model "$task" "$MODEL" "$attempt")"
+        log "implémentation (tentative $attempt/$MAX_ATTEMPTS, modèle $m)"
+        t0=$(date +%s)
+        run_agent "impl-a$attempt" "$wt" "$m" "$MAX_TURNS" "$RUN_TIMEOUT" "$ALLOWED_TOOLS" \
           "$(impl_prompt "$br" "$trel" "$gate" "$dec" "$notes")" developer
-        rc=$?
-        (( rc == 75 )) && { result "$id" requeue "budget cap \$$BUDGET_TOTAL reached"; return; }
+        rc=$?; phase_time dev $(( $(date +%s) - t0 ))
         if (( rc != 0 )); then
           explain_failure "$rc" "$RUN_TIMEOUT"
           notes="$notes
@@ -822,11 +835,12 @@ Your previous attempt on this task ended before finishing ($FAIL_REASON)."
           result "$id" park "toujours en échec après $MAX_REVIEW_ROUNDS tour(s) de correction — dernier constat : $kind" "$findings"; return
         fi
         cp "$findings" "$wt/$STATE_DIR/findings.md"
-        log "correction (tour $rounds/$MAX_REVIEW_ROUNDS)"
-        run_agent "fix-r$rounds" "$wt" "$MODEL" "$MAX_TURNS" "$RUN_TIMEOUT" "$ALLOWED_TOOLS" \
+        m="$(task_model "$task" "$MODEL" "$rounds")"
+        log "correction (tour $rounds/$MAX_REVIEW_ROUNDS, modèle $m)"
+        t0=$(date +%s)
+        run_agent "fix-r$rounds" "$wt" "$m" "$MAX_TURNS" "$RUN_TIMEOUT" "$ALLOWED_TOOLS" \
           "$(fix_prompt "$br" "$trel" "$gate" "$dec" "$STATE_DIR/findings.md")" developer
-        rc=$?
-        (( rc == 75 )) && { result "$id" requeue "budget cap \$$BUDGET_TOTAL reached"; return; }
+        rc=$?; phase_time correction $(( $(date +%s) - t0 ))
         if (( rc != 0 )); then
           explain_failure "$rc" "$RUN_TIMEOUT"
           result "$id" park "le correcteur n'a pas abouti au tour $rounds ($FAIL_REASON)" "$findings"; return
@@ -845,20 +859,24 @@ Your previous attempt on this task ended before finishing ($FAIL_REASON)."
           committed=0
           { echo "Your changes were left uncommitted, and the project's git hooks"
             echo "refused to commit them:"; cat "$cerr"; } > "$glog"
-        elif run_gate "$wt" "$gate" "$glog"; then
+        elif t0=$(date +%s); run_gate "$wt" "$gate" "$glog"; then
+          phase_time gate $(( $(date +%s) - t0 ))
           settle_wt "$wt"
           log "✔ gate"
           ticket_pr_sync "$id"      # le PR du ticket (brouillon) : la revue s'y affiche
+          t0=$(date +%s)
           challenge "$id" "$task" "$trel" "$wt" "$base" "$gate" "$dec" "$rounds"; rc=$?
-          (( rc == 75 )) && { result "$id" requeue "budget cap \$$BUDGET_TOTAL reached"; return; }
+          phase_time relecture $(( $(date +%s) - t0 ))
           if (( rc == 1 )); then findings="$CHALLENGE_FINDINGS"; kind="sceptique"; phase=fix; continue; fi
           if [[ -n "$scen" ]]; then
+            t0=$(date +%s)
             verify_e2e "$id" "$trel" "$wt" "$scen" "$rounds"; rc=$?
-            (( rc == 75 )) && { result "$id" requeue "budget cap \$$BUDGET_TOTAL reached"; return; }
+            phase_time QA $(( $(date +%s) - t0 ))
             if (( rc == 1 )); then findings="$VERIFY_FINDINGS"; kind="vérification e2e"; phase=fix; continue; fi
           else
             echo "—" > "$STATE_DIR/verify/$id"
           fi
+          log "⏱ $(timing_summary "$TIMING_FILE")"
           ticket_pr_ready "$id"
           result "$id" ready "gate, $(cat "$STATE_DIR/review/$id")${scen:+, vérif. e2e $(cat "$STATE_DIR/verify/$id")}"
           return
@@ -866,6 +884,7 @@ Your previous attempt on this task ended before finishing ($FAIL_REASON)."
         # Gate rouge : à l'implémentation, c'est une tentative ratée ; après une
         # correction, c'est un constat de plus pour le tour suivant. (Si les hooks
         # ont refusé le commit, le travail reste en place pour la tentative suivante.)
+        (( committed )) && phase_time gate $(( $(date +%s) - t0 ))
         (( committed )) && settle_wt "$wt"
         mkdir -p "$wt/$STATE_DIR"; cp "$glog" "$wt/$STATE_DIR/gate.log"
         if (( rounds == 0 )); then
@@ -1009,6 +1028,7 @@ ticket_pr_body() { # ticket_pr_body <id>
   v="$(fm "$f" verify)"; [[ -n "$v" && "$v" != - ]] && echo "| QA e2e (scénario) | $(printf '%s' "$v" | sed 's/|/\\|/g') |"
   v="$(fm "$f" covers)"; [[ -n "$v" && "$v" != - ]] && echo "| Couvre | $v |"
   v="$(fm "$f" ref)"; [[ -n "$v" && "$v" != - ]] && echo "| Maquette | \`$v\` |"
+  v="$(timing_summary "$STATE_DIR/timing/$1")"; [[ -n "$v" ]] && echo "| Durées | $v |"
   v=""
   for d in $(fm "$f" decisions | tr ',;' '  '); do
     [[ "$d" == - ]] && continue
@@ -1346,7 +1366,7 @@ set_wave_status() { # set_wave_status <vague> <statut> — colonne status de WAV
 planned_waves() { [[ -f "$WAVES" ]] || { echo 0; return; }; grep -cE '\|[[:space:]]*planned[[:space:]]*\|' "$WAVES" || true; }
 
 # Triage de la vague suivante, sans humain, dans son propre worktree, intégré
-# comme n'importe quelle branche. → 0 tâches ajoutées | 1 escalade | 2 rien à trier | 75 budget
+# comme n'importe quelle branche. → 0 tâches ajoutées | 1 escalade | 2 rien à trier
 CHAIN_REASON=""
 chain_next_wave() { # chain_next_wave <vague-vérifiée> <vague>
   local prev="$1" n="$2" br="chain/wave-$2" wt="$WT_ROOT/_chain-$2" base rc text v added bad=""
@@ -1361,7 +1381,6 @@ chain_next_wave() { # chain_next_wave <vague-vérifiée> <vague>
   log "enchaînement : triage non interactif de la vague $n (modèle $CHAIN_MODEL)"
   run_agent "chain" "$wt" "$CHAIN_MODEL" "$CHAIN_TURNS" "$CHAIN_TIMEOUT" "$ALLOWED_TOOLS" "$(chain_prompt "$prev" "$n")" planner
   rc=$?
-  (( rc == 75 )) && return 75
   text="$(result_text "$LAST_JSON")"; printf '%s\n' "$text" > "$RUN_DIR/chain.md"
   (( rc != 0 )) && explain_failure "$rc" "$CHAIN_TIMEOUT"
   commit_leftovers "$wt" "chain-$n" "$RUN_DIR/leftovers.err" || true
@@ -1418,7 +1437,7 @@ publish_issues() { # publish_issues <base>
 }
 
 # Fin de vague : gate d'intégration, puis enchaînement.
-# → 0 continuer | 1 escalade (arrêt) | 2 plus rien : porte finale | 75 budget
+# → 0 continuer | 1 escalade (arrêt) | 2 plus rien : porte finale
 wave_end() { # wave_end <vague>
   local w="$1" rc
   LOG_TAG=""
@@ -1453,7 +1472,6 @@ wave_next() { # wave_next <vague-vérifiée>
   case "$rc" in
     0) return 0 ;;
     2) return 2 ;;
-    75) return 75 ;;
     *) escalate "vague $(( w + 1 ))" "$CHAIN_REASON"; return 1 ;;
   esac
 }
@@ -1563,7 +1581,6 @@ while :; do
   fi
   if [[ -z "$STOP_REASON" ]]; then
     (( consec_fails >= CONSEC_FAIL_LIMIT )) && STOP_REASON="STOP: $consec_fails consecutive failures — likely systemic; fix and rerun"
-    budget_left || STOP_REASON="budget cap \$$BUDGET_TOTAL reached"
     fw="$(foreign_writes)"
     if [[ -n "$fw" ]]; then
       NO_INTEGRATE=1
@@ -1587,7 +1604,6 @@ while :; do
       LOG_TAG=""; wave_next "$lw"; rc=$?
       case "$rc" in
         0) continue ;;
-        75) STOP_REASON="budget cap \$$BUDGET_TOTAL reached"; continue ;;
         1) STOP_REASON="escalade slice-review — voir $INBOX"; continue ;;
       esac
     fi
@@ -1599,7 +1615,6 @@ while :; do
     case "$rc" in
       0) continue ;;
       2) final_gate; FINISHED=1; break ;;
-      75) STOP_REASON="budget cap \$$BUDGET_TOTAL reached"; continue ;;
       *) STOP_REASON="escalade slice-review — voir $INBOX"; continue ;;
     esac
   fi
@@ -1613,7 +1628,6 @@ while :; do
     while IFS="$TAB" read -r id f; do
       [[ -z "$id" ]] && continue
       (( nw < PARALLEL )) || break
-      budget_left || break
       launch "$id" "$f"
       nw=$(( nw + 1 ))
     done < <(ready_tasks)
@@ -1622,7 +1636,7 @@ while :; do
 done
 
 LOG_TAG=""
-log "=== finished | spend \$$(cat "$COST_FILE") ==="
+log "=== finished ==="
 n_state() { grep "$@" "$STATE_DIR"/state/* 2>/dev/null | wc -l | tr -d ' '; }
 printf 'done: %s | blocked: %s | needs-human: %s | autres: %s\n' \
   "$(n_state -lx done)" "$(n_state -lx blocked)" "$(n_state -lx needs-human)" \

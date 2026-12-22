@@ -222,8 +222,8 @@ chacun dans son worktree, sur `task/<id>` :
 3. **PR du ticket** — l'orchestrateur (jamais l'agent) pousse `task/<id>` et
    ouvre un PR **brouillon** vers la branche d'intégration : « Closes #n »,
    jalon, épopée, gate, décisions.
-4. **Relecteur(s)** — 1 à 5 agents indépendants, en lecture seule, chacun avec
-   une lentille (intégrité, cas limites, argent, sécurité, données…). Chaque
+4. **Relecteur(s)** — 1 à 5 agents indépendants, **en parallèle**, en lecture
+   seule, chacun avec une lentille (intégrité, cas limites, argent, sécurité, données…). Chaque
    revue est **postée sur le PR**. Ils doivent tous échouer à réfuter
    (`VERDICT: NOT_REFUTED`) ; sinon le développeur corrige leurs constats,
    `MAX_REVIEW_ROUNDS` fois, puis parking. Nombre : `skeptics:` du ticket,
@@ -255,10 +255,10 @@ depuis. Un PR de release englobe les précédents non fusionnés.
 | Un ticket est parqué | Son PR reste ouvert en brouillon avec la raison, l'issue passe `status:parked`, le travail est aussi sur `parked/<id>`. Corrige la fiche, puis `agent retry <id>` |
 | `⛔ slice-review` | Le jalon ne peut pas être vérifié (tickets parqués, gate d'intégration rouge, jalon suivant intriable sans toi). Détail dans `.agent/HUMAN-INBOX.md`. Corrige, puis `agent run` : la relance vaut réponse |
 | Je veux voir ce qu'il fait | Les PR sur GitHub, `agent logs` (un seul ticket en cours) ou `agent logs <id>` |
-| Rien ne bouge depuis 20 min | Normal : dev + revue + QA prennent 10-40 min par ticket |
+| C'est long | Chaque ticket fini écrit `⏱ dev … · gate … · relecture … · QA … · total …` dans `agent logs` (et une ligne « Durées » dans son PR) : on voit où part le temps. Relecteurs en parallèle ; `PARALLEL` pour plus de tickets à la fois |
 | Il dort | Limite d'usage : il reprend seul au reset, tous les workers ensemble. La ligne `queue start` de `queue.log` dit quel compte est dépensé |
 | `reset time unparseable` en boucle | Il ne connaît pas l'heure de reset : attente qui double à chaque échec, reprise dès que ça passe |
-| Il s'est arrêté seul | 3 parkings de suite = panne systémique, ou budget atteint. `agent status`, corrige, `agent run` |
+| Il s'est arrêté seul | 3 parkings de suite = panne systémique. `agent status`, corrige, `agent run` |
 | Crash, Ctrl-C, Mac éteint | `agent run` : les workers encore vivants sont adoptés, les autres reprennent dans leur worktree |
 | `checkout d'intégration modifié hors orchestrateur` | Quelqu'un (ou un agent évadé) a modifié un fichier suivi dans le checkout du run. Range-le, puis `agent run` |
 | Un ticket ne doit PAS tourner | `risk: owner` dans **la fiche** — il passe dans la checklist du PR de release |
@@ -308,10 +308,11 @@ Variables d'environnement (par run) :
 
 | Variable | Défaut | Rôle |
 |---|---|---|
-| `PARALLEL` | 2 | tickets simultanés |
-| `MODEL` / `SKEPTIC_MODEL` / `VERIFY_MODEL` / `CHAIN_MODEL` | sonnet | modèles : dev / relecteur / QA / planificateur de jalon |
-| `PLAN_MODEL` / `PLAN_TURNS` / `PLAN_TIMEOUT` | `$MODEL` / 120 / 45m | l'équipe de planification (`opus` conseillé : peu d'appels, beaucoup d'enjeu) |
-| `BUDGET_TOTAL` / `BUDGET_PER_RUN` | 40.00 / 5.00 | plafonds en $ (cumulé, plan compris / par appel) |
+| `PARALLEL` | 4 | tickets simultanés |
+| `BEST_MODEL` | opus | le meilleur modèle, utilisé quand ça compte : toute la planification, le tri des jalons, les tickets `review` ou `sensitive:` (dev, relecteurs, QA), toute 2e tentative ou 2e correction, et `model: best` sur un ticket |
+| `MODEL` / `SKEPTIC_MODEL` / `VERIFY_MODEL` | sonnet | le modèle rapide des tickets courants : dev / relecteur / QA |
+| `CHAIN_MODEL` | `$BEST_MODEL` | planificateur de chaque jalon suivant |
+| `PLAN_MODEL` / `PLAN_TURNS` / `PLAN_TIMEOUT` | `$BEST_MODEL` / 120 / 45m | l'équipe de planification |
 | `MAX_TURNS` / `RUN_TIMEOUT` | 150 / 30m | par implémentation |
 | `MAX_ATTEMPTS` / `MAX_REVIEW_ROUNDS` | 2 / 2 | avant parking |
 | `CONSEC_FAIL_LIMIT` | 3 | parkings de suite avant arrêt |
@@ -425,8 +426,6 @@ dépôt, décision structurelle sans défaut défendable), c'est un slice-review
 - **Parking** : une tâche qui échoue (gate, sceptiques, vérification) est
   parquée sur `parked/<id>` avec ses constats ; la boucle continue avec le
   reste. 3 parkings consécutifs = arrêt complet.
-- **Budget** : plafond total et par appel ; atteint = arrêt propre, reprise au
-  prochain `agent run`.
 - **Reprise après crash** : runner unique par dépôt (`run/runner.pid`),
   workers adoptés ou repris dans leur worktree, rien ne se perd.
 - **NEVER lists** : si une étape semble exiger un item NEVER, l'agent écrit le
@@ -491,7 +490,6 @@ mauvais profil dort sur une limite qui n'est pas celle que vous surveillez.
 ```bat
 cd \chemin\du\worktree
 set QUEUE_MODE=local
-set BUDGET_TOTAL=15.00
 \chemin\agent-workflow\scripts\autorun-queue.cmd
 ```
 

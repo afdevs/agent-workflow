@@ -1,6 +1,6 @@
 # lib/plan.sh — `agent plan` : l'équipe de planification, sans humain.
 #
-# Sourcé par autorun-queue.sh en mode plan : run_agent, log, budget, limites
+# Sourcé par autorun-queue.sh en mode plan : run_agent, log, limites
 # d'usage et lecture des verdicts viennent de lui. Compatible bash 3.2.
 #
 #   analyste ──▶ chercheur ──▶ PM ──▶ UX ──▶ architecte ──▶ planificateur
@@ -329,14 +329,13 @@ plan_strays() {
     | head -n 8 | tr '\n' ' '
 }
 
-run_stage() { # run_stage <étape> → 0 | 1 échec | 3 budget
+run_stage() { # run_stage <étape> → 0 | 1 échec
   local st="$1" art rc text v why strays before
   art="$(stage_artifact "$st")"
   before="$(plan_strays)"
   log "▶ $(stage_title "$st") → $art"
   run_agent "plan-$st" "$PWD" "$PLAN_MODEL" "$PLAN_TURNS" "$PLAN_TIMEOUT" "$PLAN_TOOLS" "$(stage_prompt "$st")" "$st"
   rc=$?
-  (( rc == 75 )) && { log "budget \$$BUDGET_TOTAL épuisé — relance avec BUDGET_TOTAL=… agent plan (reprise à cette étape)"; return 3; }
   text="$(result_text "$LAST_JSON")"; printf '%s\n' "$text" > "$RUN_DIR/$st.md"
   (( rc != 0 )) && explain_failure "$rc" "$PLAN_TIMEOUT"
   strays="$(plan_strays)"
@@ -530,7 +529,7 @@ plan_report() {
   n_adr="$(ls "$ADR_DIR"/*.md 2>/dev/null | wc -l | tr -d ' ')"
   unc="$(fr_uncovered)"
   LOG_TAG=""
-  log "=== plan prêt | spend \$$(cat "$COST_FILE") ==="
+  log "=== plan prêt ==="
   {
     echo
     echo "${c_b}PLAN PRÊT${c_0} — $(plan_name)"

@@ -139,7 +139,7 @@ later ones.
 7. **Business rules** — every computed number, every limit, every "who may".
    Rows by default.
 8. **Vocabulary** — project terms an agent could misread → `CONTEXT.md`.
-9. **Budget and blast tolerance** — acceptable worst case overnight; sets
+9. **Blast tolerance** — acceptable worst case overnight; sets
    which tasks get `sensitive:` and how many skeptics. Ask only if the
    document's stakes are unclear.
 

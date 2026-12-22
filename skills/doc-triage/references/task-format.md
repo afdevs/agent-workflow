@@ -24,6 +24,7 @@ skeptics: 3               # (optional) explicit count, 1–5
 epic: E2                  # (optional) its epic in .agent/EPICS.md → parent issue on GitHub
 covers: FR-4, FR-7        # (optional) requirement ids from the PRD it satisfies
 ref: docs/specs/x/prototype/app/invoices.html   # (optional) the prototype page / source section it realises
+model: best               # (optional) best | a model name — default: automatic
 ---
 ```
 
@@ -71,6 +72,12 @@ Rules:
   it. Give every ticket that builds or changes a screen a `ref:` when a
   prototype exists, and a `verify:`. The path must exist in the repo —
   `agent preflight` warns otherwise.
+
+- `model` is rarely needed: `risk: review` and `sensitive:` tickets already
+  get the best model (developer, reviewers, QA), and any ticket moves to it
+  on its second attempt or fix round. Set `model: best` on a routine-looking
+  ticket that is genuinely hard (tricky algorithm, subtle concurrency, a
+  delicate refactor of shared code).
 
 ## Body template
 

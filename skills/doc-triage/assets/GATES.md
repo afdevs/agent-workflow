@@ -85,4 +85,4 @@ release PR's checklist and an issue assigned to you.
 **The only mid-run escalation is slice-review:** a wave that cannot verify
 (parked tickets, red integration gate, a next slice that cannot be triaged
 without a human) stops the loop with an entry in `.agent/HUMAN-INBOX.md`.
-Budget caps, usage limits and crashes are handled without a human.
+Usage limits and crashes are handled without a human.

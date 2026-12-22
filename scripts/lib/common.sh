@@ -642,7 +642,7 @@ preflight() {
   # « result » : sans jq ni python3, tout serait lu comme réfuté (fail closed).
   if command -v jq >/dev/null 2>&1; then pf ok jq
   elif [[ "$QUEUE_MODE" != local ]]; then pf fail "jq requis en QUEUE_MODE=$QUEUE_MODE"
-  elif command -v python3 >/dev/null 2>&1; then pf warn "jq absent — python3 lira coûts et verdicts (brew install jq recommandé)"
+  elif command -v python3 >/dev/null 2>&1; then pf warn "jq absent — python3 lira les verdicts (brew install jq recommandé)"
   else pf fail "ni jq ni python3 — impossible de lire les verdicts des sceptiques (brew install jq)"; fi
   if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then pf ok "timeout"
   else pf warn "pas de timeout (macOS : brew install coreutils) — un agent bloqué ne sera pas tué"; fi
@@ -799,8 +799,7 @@ preflight() {
 # Le corps d'un PR de release : tout ce que l'humain doit juger, et rien d'autre.
 # Avec une vague : le jalon M<vague> seul (PR de release ouvert à sa vérification).
 final_pr_body() { # final_pr_body <ligne-statut-gate-intégration> [vague]
-  local W="${2:-}" t id risk wave f st pr rv vf ttl cost n sens num prev w2 u
-  cost="$(cat "$STATE_DIR/cost_usd" 2>/dev/null || echo '?')"
+  local W="${2:-}" t id risk wave f st pr rv vf ttl n sens num prev w2 u
   if [[ -n "$W" ]]; then
     u="$(wave_slice "$W")"
     echo "## Release M$W${u:+ — $u}"
@@ -829,7 +828,6 @@ final_pr_body() { # final_pr_body <ligne-statut-gate-intégration> [vague]
   echo
   echo "- **Porte 1 :** \`$(policy decision_gate 'non consignée')\`"
   echo "- **Gate d'intégration :** $1"
-  echo "- **Coût agents (cumulé) :** \$$cost"
   [[ -n "$(policy spec_dir)" ]] && echo "- **Spécifications :** \`$(policy spec_dir)/\`"
   echo
   echo "### Tickets fusionnés"
