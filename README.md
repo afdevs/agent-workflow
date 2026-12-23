@@ -264,7 +264,10 @@ ensemble ; `agent status` dit qui attend qui. Sans `touches:`, rien ne change.
    rejoué si d'autres tickets ont atterri entre-temps, avance de la branche
    d'intégration, push : GitHub marque le PR fusionné, l'issue se ferme (et
    l'épopée avec son dernier ticket). Conflit → le ticket est relancé sur la
-   base à jour, sur le même PR.
+   base à jour, sur le même PR. Gate rouge une fois intégrée → rejoué une
+   fois (test instable, base ou ports partagés), puis le ticket retourne au
+   développeur avec le travail des voisins fusionné ; parqué seulement après
+   `MAX_MERGE_FIXES` renvois.
 
 En fin de jalon : **gate d'intégration** (build + test + smoke de
 `GATES.md`), **PR de release** vers le tronc (auto-merge optionnel), jalon
@@ -349,6 +352,7 @@ Variables d'environnement (par run) :
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `PARALLEL` | 4 | tickets simultanés |
+| `MAX_MERGE_FIXES` | 2 | gate rouge une fois intégrée : combien de fois le ticket retourne au développeur avant parking |
 | `BEST_MODEL` | opus | le meilleur modèle, utilisé quand ça compte : toute la planification, le tri des jalons, les tickets `review` ou `sensitive:` (dev, relecteurs, QA), toute 2e tentative ou 2e correction, et `model: best` sur un ticket |
 | `MODEL` / `SKEPTIC_MODEL` / `VERIFY_MODEL` | sonnet | le modèle rapide des tickets courants : dev / relecteur / QA |
 | `CHAIN_MODEL` | `$BEST_MODEL` | planificateur de chaque jalon suivant |

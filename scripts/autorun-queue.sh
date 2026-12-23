@@ -84,6 +84,7 @@ PARALLEL="${PARALLEL:-4}"                  # tâches simultanées, chacune dans 
 GATE_TIMEOUT="${GATE_TIMEOUT:-15m}"
 SETUP_TIMEOUT="${SETUP_TIMEOUT:-20m}"      # installation des dépendances d'un worktree
 INTEGRATION_TIMEOUT="${INTEGRATION_TIMEOUT:-30m}"
+MAX_MERGE_FIXES="${MAX_MERGE_FIXES:-2}"     # gate rouge une fois intégrée → renvoyée au développeur avant parking
 MAX_CONFLICT_RETRIES="${MAX_CONFLICT_RETRIES:-1}"  # conflit au merge → relancée sur la nouvelle base
 TICK="${TICK:-5}"                          # secondes entre deux tours de l'ordonnanceur
 # ─── auto-revue : des sceptiques qui doivent échouer à réfuter ───────────────
@@ -125,7 +126,7 @@ INTEGRATION_BRANCH="$(current_branch)"
 RUN_DIR="$STATE_DIR/logs/_orchestrator"
 LAST_JSON=""; LAST_ERR=""
 
-mkdir -p "$STATE_DIR"/{state,workers,result,base,attempts,resume,crashes,conflicts,review,verify,indicative,pr,waves,locks,logs} "$RUN_DIR"
+mkdir -p "$STATE_DIR"/{state,workers,result,base,attempts,resume,crashes,conflicts,regate,regates,review,verify,indicative,pr,waves,locks,logs} "$RUN_DIR"
 [[ -f "$INBOX" ]] || { mkdir -p "$(dirname "$INBOX")"; printf '# Human inbox\n\nTasks the agent could not or must not do.\n\n' > "$INBOX"; }
 
 LOG_TAG=""
@@ -891,6 +892,11 @@ decision, write a DECISION-NEEDED line in $PROGRESS and finish your own task."
   fi
 
   phase=impl
+  # Déjà relue, mais rouge une fois fusionnée (voir send_back) : on corrige, on
+  # ne réimplémente pas.
+  if [[ -s "$STATE_DIR/regate/$id" ]]; then
+    findings="$STATE_DIR/regate/$id"; kind="gate rouge une fois intégrée"; phase=fix
+  fi
   while :; do
     case "$phase" in
       impl)
@@ -1074,7 +1080,20 @@ merge_branch() { # merge_branch <branche> <message> <gate|""> <base> <log> [hook
     fi
     if [[ -n "$gate" && "$base" != "$head" ]]; then
       log "gate rejoué sur le résultat intégré (du travail a atterri depuis le départ)"
-      run_gate "$INT_WT" "$gate" "$mlog.gate" || return 3
+      # La fusion a pu changer les lockfiles (un ticket qui ajoute un paquet) :
+      # les dépendances installées avant elle ne suffisent plus.
+      if ! setup_wt "$INT_WT"; then
+        cp "$INT_WT/$STATE_DIR/setup.log" "$mlog.gate" 2>/dev/null
+        log "✘ installation en échec sur le résultat intégré"; return 3
+      fi
+      # Un rouge ne compte que s'il se répète : base ou ports partagés avec un
+      # autre worktree, test instable… Le premier échec reste dans .gate.1.
+      if ! run_gate "$INT_WT" "$gate" "$mlog.gate"; then
+        cp "$mlog.gate" "$mlog.gate.1"; settle_wt "$INT_WT"
+        log "✘ gate rouge sur le résultat intégré — rejoué une fois"
+        run_gate "$INT_WT" "$gate" "$mlog.gate" || return 3
+        log "⚠ gate instable : rouge puis vert sur le même code (premier échec : $mlog.gate.1)"
+      fi
     fi
     sha="$(git -C "$INT_WT" rev-parse HEAD)"
     [[ -n "$hook" ]] && "$hook"
@@ -1255,6 +1274,7 @@ park_task() { # park_task <id> <raison> [constats]
     git worktree remove --force "$wt" >/dev/null 2>&1
   fi
   git show-ref --verify --quiet "refs/heads/$br" && git branch -M "$br" "parked/$id" >/dev/null 2>&1
+  rm -f "$STATE_DIR/regate/$id" "$STATE_DIR/regates/$id"
   set_status "$id" blocked
   last_err="$(ls -t "$STATE_DIR/logs/$id"/*.err 2>/dev/null | head -n1)"; OUT_ERR="${last_err:-$OUT_ERR}"
   { echo "## $id — $title"
@@ -1323,7 +1343,7 @@ handle_result() { # handle_result <id> [startup]
   IFS="$US" read -r outcome reason findings < "$res"
   rm -f "$res"
   case "$outcome" in
-    ready)   set_status "$id" ready; log "◆ $id prête à intégrer — $reason" ;;
+    ready)   rm -f "$STATE_DIR/regate/$id"; set_status "$id" ready; log "◆ $id prête à intégrer — $reason" ;;
     park)    park_task "$id" "$reason" "$findings" ;;
     requeue) set_status "$id" pending; log "↺ $id remise en attente — $reason" ;;
     *)       set_status "$id" pending; log "⚠ $id — résultat illisible '$outcome', reprise" ;;
@@ -1353,6 +1373,31 @@ recover() {
   done
 }
 
+# Gate rouge une fois intégrée : le ticket passe seul, pas avec ses voisins. Le
+# travail intégré est fusionné dans son worktree et le développeur corrige sur
+# place ; gate, relecture et QA suivent comme d'habitude. → 1 : à parquer
+send_back() { # send_back <id> <gate> <log-du-gate>
+  local id="$1" wt="$WT_ROOT/$1" br head n
+  br="$(task_branch "$id")"; head="$(git rev-parse HEAD)"
+  n=$(( $(cat "$STATE_DIR/regates/$id" 2>/dev/null || echo 0) + 1 ))
+  (( n <= MAX_MERGE_FIXES )) || return 1
+  [[ "$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null)" == "$br" ]] || return 1
+  if ! git -C "$wt" merge -q --no-edit -m "merge: $INTEGRATION_BRANCH dans $br" "$head" >>"$LOG" 2>&1; then
+    git -C "$wt" merge --abort >/dev/null 2>&1; return 1
+  fi
+  echo "$n" > "$STATE_DIR/regates/$id"
+  echo "$head" > "$STATE_DIR/base/$id"     # la relecture ne montre que le diff du ticket
+  { echo "# Gate red once merged with the neighbouring tickets — Blocking"; echo
+    echo "This ticket passed its gate and its review alone, but the gate fails on top"
+    echo "of the work integrated meanwhile. That work is now merged into this branch."
+    echo "Find the interaction and fix it, without undoing the other tickets' work or"
+    echo "weakening a test. If the gate passes here, look for a flaky test or for state"
+    echo "shared with other worktrees (database, ports) and make this ticket robust to it."
+    echo; echo "Gate: \`$2\`"; echo; echo '```'; tail -n 80 "$3" 2>/dev/null; echo '```'; } > "$STATE_DIR/regate/$id"
+  set_status "$id" pending
+  log "↺ gate rouge une fois intégrée — renvoyée au développeur sur la base à jour ($n/$MAX_MERGE_FIXES)"
+}
+
 integrate() { # integrate <id> → 0 | 1 (parquée/relancée) | 4 panne systémique
   local id="$1" task br gate base title rc mlog n
   task="$(task_file "$id")"; br="$(task_branch "$id")"; gate="$(fm "$task" gate)"; title="$(fm "$task" title)"
@@ -1368,7 +1413,7 @@ integrate() { # integrate <id> → 0 | 1 (parquée/relancée) | 4 panne systémi
       harvest_decisions "$id" "$base" "$br"   # le diff de LA tâche, pas de tout ce qui a atterri
       git worktree remove --force "$WT_ROOT/$id" >/dev/null 2>&1
       git branch -q -d "$br" >/dev/null 2>&1
-      rm -f "$STATE_DIR/base/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/baseline/$id" "$STATE_DIR/resume/$id" "$STATE_DIR/crashes/$id" "$STATE_DIR/conflicts/$id"
+      rm -f "$STATE_DIR/base/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/baseline/$id" "$STATE_DIR/resume/$id" "$STATE_DIR/crashes/$id" "$STATE_DIR/conflicts/$id" "$STATE_DIR/regates/$id"
       sync_runner_files "décisions soulevées par $id"
       ticket_landed "$id" "$CUR_SUMMARY"
       log "✔ $id intégrée → $INTEGRATION_BRANCH @ $(git rev-parse --short HEAD)"
@@ -1388,6 +1433,7 @@ integrate() { # integrate <id> → 0 | 1 (parquée/relancée) | 4 panne systémi
       fi
       return 1 ;;
     3)
+      send_back "$id" "$gate" "$mlog.gate" && return 1
       park_task "$id" "gate rouge une fois intégrée — interaction avec une tâche voisine ($mlog.gate)"
       return 1 ;;
     *)
