@@ -17,6 +17,10 @@ case "$p" in
       gates) sed -i.bak 's/^integration_test:.*/integration_test: true/' .agent/GATES.md; rm -f .agent/GATES.md.bak; git add .agent ;;
       key) if (( n == 1 )); then echo "k=sk_live_$(printf 'a%.0s' 1 2 3 4 5 6 7 8 9 10 11 12)" > src/conf.txt; else echo 'k=$STRIPE_KEY' > src/conf.txt; fi; git add src ;;
       leaky) echo "k=ghp_$(printf 'a%.0s' $(seq 36))" > src/conf.txt; git add src ;;
+      pkg) mkdir -p node_modules; echo '{"v":2}' > package.json; cp package.json node_modules/; git add package.json; sleep 5 ;;
+      flaky) sleep 5 ;;
+      clash) if (( n == 1 )); then sleep 5; else echo ok > src/fixed.txt; git add src; fi ;;
+      stubborn) (( n == 1 )) && sleep 5 ;;
       pusher) git -C . push origin HEAD:refs/heads/rogue >> "$STUB_LOG.push" 2>&1; echo "push rc=$?" >> "$STUB_LOG.push" ;;
     esac
     git commit -qm "feat($id): work"

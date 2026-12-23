@@ -134,6 +134,16 @@ go() { ( cd "$T/$1/app" && STUB_LOG="$T/$1/stub.log" TICK=1 _CAFFEINATED=1 $TO /
 ( mk c true limiter good leaky; go c ) &
 ( mk s true one two three; cd "$T/s/app" && for i in one two; do sed -i.bak 's/^gate:/touches: src\/shared.txt\'$'\n''gate:/' .agent/queue/01-$i.md; done
   sed -i.bak 's/^gate:/touches: other.txt\'$'\n''gate:/' .agent/queue/01-three.md; rm -f .agent/queue/*.bak; git add -A; git commit -qm touches; go s ) &
+regate() { # regate <name> <id> <gate> — <id> lands after "peer", so its gate runs again on the merged result
+  mk "$1" true peer "$2"; cd "$T/$1/app" || exit 1
+  echo node_modules/ > .gitignore; echo '{"v":1}' > package.json
+  sed -i.bak "s#^worktree_setup:.*#worktree_setup: mkdir -p node_modules \&\& cp package.json node_modules/#" .agent/GATES.md
+  G="$3" awk '/^gate:/ { print "gate: " ENVIRON["G"]; next } { print }' ".agent/queue/01-$2.md" > x && mv x ".agent/queue/01-$2.md"
+  rm -f .agent/*.bak; git add -A; git commit -qm regate; go "$1"; }
+( regate p pkg 'cmp package.json node_modules/package.json' ) &
+( regate f flaky "case \$PWD in */_integration) test -f $T/f/seen || { touch $T/f/seen; false; } ;; esac" ) &
+( regate m clash 'test ! -f src/peer.txt || test -f src/fixed.txt' ) &
+( regate z stubborn 'test ! -f src/peer.txt' ) &
 ( mk d true x; STUB_LOGGED_IN=false go d ) &
 wait
 rc() { cat "$T/$1/rc"; }; rem() { git -C "$T/$1/github.com/acme/app.git" "${@:2}"; }
@@ -161,5 +171,11 @@ seq_s() { grep -nE '▶ (one|two|three) |✔ (one|two|three) intégrée' "$T/s/o
 ok "all three land" '[[ $(rc s) == 0 ]] && [[ $(grep -cE "(one|two|three) intégrée" "$T/s/out.log") -ge 3 ]]'
 ok "the second starts only after the first has merged" 'seq_s | grep "▶one.*✔one.*▶two" >/dev/null'
 ok "the unrelated one starts in parallel" 'seq_s | grep "▶three.*✔one" >/dev/null'
+
+echo "red only once merged"
+ok "a ticket that adds a package: dependencies follow the merge" '[[ $(rc p) == 0 ]] && grep -q "pkg intégrée" "$T/p/out.log" && [[ $(grep -c "DEV pkg" "$T/p/stub.log") == 1 ]]'
+ok "a gate red once then green lands, and says so" '[[ $(rc f) == 0 ]] && grep -q "flaky intégrée" "$T/f/out.log" && grep -q "gate instable" "$T/f/out.log" && [[ $(grep -c "DEV flaky" "$T/f/stub.log") == 1 ]]'
+ok "a real interaction goes back to the developer, then lands" '[[ $(rc m) == 0 ]] && grep -q "renvoyée au développeur" "$T/m/out.log" && grep -q "clash intégrée" "$T/m/out.log" && ! grep -q PARKED "$T/m/out.log"'
+ok "one that cannot be fixed is still parked" '[[ $(rc z) == 3 ]] && grep -q "PARKED stubborn" "$T/z/out.log" && ! grep -q "stubborn intégrée" "$T/z/out.log"'
 
 echo; if (( FAILS )); then echo "$FAILS of $N FAILED"; exit 1; fi; echo "all $N passed"

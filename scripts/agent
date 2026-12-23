@@ -253,7 +253,7 @@ cmd_retry() {
   f="$(task_file "$id")"
   [[ -z "$f" ]] && { echo "${c_err}Tâche $id introuvable dans $QUEUE_DIR/${c_0}"; exit 1; }
   rm -f "$STATE_DIR/state/$id" "$STATE_DIR/attempts/$id" "$STATE_DIR/baseline/$id" "$STATE_DIR/crashes/$id" "$STATE_DIR/conflicts/$id" \
-        "$STATE_DIR/result/$id" "$STATE_DIR/resume/$id"
+        "$STATE_DIR/result/$id" "$STATE_DIR/resume/$id" "$STATE_DIR/regate/$id" "$STATE_DIR/regates/$id"
   # Sa vague redevient non vérifiée : elle se re-vérifiera quand la tâche aura atterri.
   w="$(fm "$f" wave)"; rm -f "$STATE_DIR/waves/${w:-1}.verified"
   inbox_drop "$id" && echo "${c_dim}Entrée d'échec retirée de $INBOX (elle sera réécrite si ça rate encore).${c_0}"
